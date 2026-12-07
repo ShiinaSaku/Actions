@@ -64,8 +64,7 @@ struct FribbTargetRow {
 
 pub async fn seed_tmdb_xrefs(
     pool: &PgPool,
-    by_anilist: &std::collections::HashMap<i32, String>,
-    by_mal: &std::collections::HashMap<i32, String>,
+    fribb: &crate::sources::FribbMaps,
 ) -> Result<usize, String> {
     let missing: Vec<FribbTargetRow> = sqlx::query_as(
         r#"
@@ -87,14 +86,14 @@ pub async fn seed_tmdb_xrefs(
     let mut external_ids = Vec::with_capacity(missing.len());
 
     for row in missing {
-        let tmdb_id = row
+        let tmdb_ref = row
             .anilist_id
-            .and_then(|id| by_anilist.get(&id))
-            .or_else(|| row.mal_id.and_then(|id| by_mal.get(&id)));
-        if let Some(tid) = tmdb_id {
+            .and_then(|id| fribb.by_anilist.get(&id))
+            .or_else(|| row.mal_id.and_then(|id| fribb.by_mal.get(&id)));
+        if let Some(t) = tmdb_ref {
             media_ids.push(row.id);
             providers.push("tmdb".to_string());
-            external_ids.push(tid.clone());
+            external_ids.push(t.tmdb_id.clone());
         }
     }
 
@@ -124,6 +123,8 @@ pub async fn load_candidates(
     limit: i64,
     has_tmdb_key: bool,
     exclude_ids: &[i64],
+    tmdb_anilist_ids: &[i32],
+    tmdb_mal_ids: &[i32],
 ) -> Result<Vec<CandidateRow>, String> {
     let excluded: Vec<i64> = if exclude_ids.is_empty() {
         vec![-1]
@@ -183,7 +184,11 @@ pub async fn load_candidates(
           OR (status = 'RELEASING' AND id IN (
             SELECT id FROM media WHERE status = 'RELEASING' AND updated_at < NOW() - INTERVAL '6 hours'
           ))
-          OR ($2 AND tmdb_id <> '' AND existing_asset_source IN ('kitsu', 'mal', 'aodb'))
+          OR (
+            $2
+            AND existing_asset_source IN ('kitsu', 'mal', 'aodb')
+            AND (tmdb_id <> '' OR anilist_id = ANY($4) OR mal_id = ANY($5))
+          )
         ORDER BY
           CASE WHEN in_user_library THEN 0 ELSE 1 END,
           CASE WHEN status = 'RELEASING' THEN 0 ELSE 1 END,
@@ -197,6 +202,8 @@ pub async fn load_candidates(
     .bind(&excluded)
     .bind(has_tmdb_key)
     .bind(limit)
+    .bind(tmdb_anilist_ids)
+    .bind(tmdb_mal_ids)
     .fetch_all(pool)
     .await
     .map_err(|e| format!("load_candidates failed: {e}"))

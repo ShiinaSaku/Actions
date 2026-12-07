@@ -9,11 +9,39 @@ use std::time::{Duration, SystemTime};
 
 const USER_AGENT: &str = "YozoraPipelineRs/1.0 (+https://yozora.moe)";
 
+#[derive(Clone, Debug)]
+pub struct FribbTmdbRef {
+    pub tmdb_id: String,
+    pub tmdb_season: Option<i32>,
+}
+
+#[derive(Clone, Default)]
+pub struct FribbMaps {
+    pub by_anilist: HashMap<i32, FribbTmdbRef>,
+    pub by_mal: HashMap<i32, FribbTmdbRef>,
+    pub anilist_ids: Vec<i32>,
+    pub mal_ids: Vec<i32>,
+}
+
+impl FribbMaps {
+    pub fn lookup(&self, anilist_id: i32, mal_id: i32) -> Option<&FribbTmdbRef> {
+        self.by_anilist
+            .get(&anilist_id)
+            .or_else(|| self.by_mal.get(&mal_id))
+    }
+}
+
+#[derive(Deserialize)]
+struct FribbSeason {
+    tmdb: Option<i32>,
+}
+
 #[derive(Deserialize)]
 struct FribbEntry {
     anilist_id: Option<i32>,
     mal_id: Option<i32>,
     themoviedb_id: Option<serde_json::Value>,
+    season: Option<FribbSeason>,
 }
 
 fn extract_tmdb_num(val: &serde_json::Value) -> Option<i64> {
@@ -113,6 +141,8 @@ struct TMDBCombinedPayload {
     next_episode_to_air: Option<TMDBNextEpisode>,
     images: Option<TMDBImagesPayload>,
     videos: Option<TMDBVideosPayload>,
+    #[serde(flatten)]
+    extra: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -190,10 +220,7 @@ pub struct FetchedCandidate {
     pub clearlogo: Option<MasterDownload>,
 }
 
-pub async fn load_fribb_maps(
-    client: &Client,
-    cache_dir: &Path,
-) -> (HashMap<i32, String>, HashMap<i32, String>) {
+pub async fn load_fribb_maps(client: &Client, cache_dir: &Path) -> FribbMaps {
     let cache_file = cache_dir.join("anime-list-mini.json");
     let mut raw: Option<String> = None;
 
@@ -227,24 +254,29 @@ pub async fn load_fribb_maps(
         }
     }
 
-    let mut by_anilist = HashMap::new();
-    let mut by_mal = HashMap::new();
+    let mut maps = FribbMaps::default();
     if let Some(json) = raw {
         if let Ok(entries) = serde_json::from_str::<Vec<FribbEntry>>(&json) {
             for e in entries {
                 if let Some(s) = e.themoviedb_id.as_ref().and_then(parse_fribb_tmdb) {
+                    let meta = FribbTmdbRef {
+                        tmdb_id: s,
+                        tmdb_season: e.season.and_then(|sec| sec.tmdb).filter(|&v| v > 0),
+                    };
                     if let Some(aid) = e.anilist_id.filter(|&v| v > 0) {
-                        by_anilist.insert(aid, s.clone());
+                        maps.by_anilist.insert(aid, meta.clone());
                     }
                     if let Some(mid) = e.mal_id.filter(|&v| v > 0) {
-                        by_mal.insert(mid, s);
+                        maps.by_mal.insert(mid, meta);
                     }
                 }
             }
         }
     }
 
-    (by_anilist, by_mal)
+    maps.anilist_ids = maps.by_anilist.keys().copied().collect();
+    maps.mal_ids = maps.by_mal.keys().copied().collect();
+    maps
 }
 
 fn clean_text(raw: Option<String>) -> Option<String> {
@@ -392,27 +424,40 @@ pub async fn fetch_candidate(
     client: &Client,
     row: CandidateRow,
     tmdb_api_key: &str,
+    fribb: &FribbMaps,
 ) -> FetchedCandidate {
     let mut patch = MediaUpdatePatch::default();
     let mut cover_candidates: Vec<(String, &'static str)> = Vec::new();
     let mut banner_candidates: Vec<(String, &'static str)> = Vec::new();
     let mut logo_candidates: Vec<(String, &'static str)> = Vec::new();
 
-    // 1. TMDB Combined Call (metadata + trailers + next_episode_to_air + /original images)
+    // 1. TMDB Combined Call (Xref OR in-memory Fribb + optional season/{n}/images in 1 HTTP call)
+    let fribb_ref = fribb.lookup(row.anilist_id, row.mal_id);
+    let effective_tmdb_id = if !row.tmdb_id.is_empty() {
+        Some(row.tmdb_id.as_str())
+    } else {
+        fribb_ref.map(|f| f.tmdb_id.as_str())
+    };
+    let tmdb_season = fribb_ref.and_then(|f| f.tmdb_season);
+
     let mut tmdb_checked = false;
-    if !tmdb_api_key.is_empty() && !row.tmdb_id.is_empty() {
+    if let (false, Some(raw_tmdb)) = (tmdb_api_key.is_empty(), effective_tmdb_id) {
         tmdb_checked = true;
-        let (kind, tmdb_num) = if let Some(rest) = row.tmdb_id.strip_prefix("tv:") {
+        let (kind, tmdb_num) = if let Some(rest) = raw_tmdb.strip_prefix("tv:") {
             ("tv", rest)
-        } else if let Some(rest) = row.tmdb_id.strip_prefix("movie:") {
+        } else if let Some(rest) = raw_tmdb.strip_prefix("movie:") {
             ("movie", rest)
         } else if row.format.eq_ignore_ascii_case("MOVIE") {
-            ("movie", row.tmdb_id.as_str())
+            ("movie", raw_tmdb)
         } else {
-            ("tv", row.tmdb_id.as_str())
+            ("tv", raw_tmdb)
+        };
+        let append = match (kind, tmdb_season) {
+            ("tv", Some(sec)) if sec >= 1 => format!("images,videos,season/{sec}/images"),
+            _ => "images,videos".to_string(),
         };
         let url = format!(
-            "https://api.themoviedb.org/3/{kind}/{tmdb_num}?api_key={tmdb_api_key}&append_to_response=images,videos&include_image_language=en,ja,null",
+            "https://api.themoviedb.org/3/{kind}/{tmdb_num}?api_key={tmdb_api_key}&append_to_response={append}&include_image_language=en,ja,null",
         );
         if let Ok(resp) = client
             .get(&url)
@@ -462,6 +507,22 @@ pub async fn fetch_candidate(
                         }
                     }
 
+                    let season_poster = match (kind, tmdb_season) {
+                        ("tv", Some(sec)) if sec >= 1 => tmdb
+                            .extra
+                            .get(&format!("season/{sec}/images"))
+                            .and_then(|v| serde_json::from_value::<TMDBImagesPayload>(v.clone()).ok())
+                            .and_then(|si| si.posters)
+                            .and_then(|v| pick_tmdb_image(&v, false)),
+                        _ => None,
+                    };
+
+                    if let Some(p) = season_poster {
+                        let u = format!("https://image.tmdb.org/t/p/original{p}");
+                        patch.cover_extra_large = Some(u.clone());
+                        cover_candidates.push((u, "tmdb"));
+                    }
+
                     if let Some(imgs) = tmdb.images {
                         if let Some(p) = imgs
                             .posters
@@ -470,7 +531,9 @@ pub async fn fetch_candidate(
                             .or(tmdb.poster_path)
                         {
                             let u = format!("https://image.tmdb.org/t/p/original{p}");
-                            patch.cover_extra_large = Some(u.clone());
+                            if patch.cover_extra_large.is_none() {
+                                patch.cover_extra_large = Some(u.clone());
+                            }
                             cover_candidates.push((u, "tmdb"));
                         }
                         if let Some(b) = imgs

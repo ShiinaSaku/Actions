@@ -119,7 +119,7 @@ pub fn encode_asset_set(
             let avif = RavifEncoder::new()
                 .with_quality(avif_quality)
                 .with_alpha_quality(90.0)
-                .with_speed(6)
+                .with_speed(7)
                 .with_alpha_color_mode(AlphaColorMode::UnassociatedDirty)
                 .with_num_threads(Some(1))
                 .encode_rgba(Img::new(rgba_buf.as_rgba(), out_w as usize, out_h as usize))
@@ -133,7 +133,7 @@ pub fn encode_asset_set(
             let webp_encoded = webp::Encoder::from_rgb(&rgb_buf, out_w, out_h).encode(webp_quality);
             let avif = RavifEncoder::new()
                 .with_quality(avif_quality)
-                .with_speed(6)
+                .with_speed(7)
                 .with_num_threads(Some(1))
                 .encode_rgb(Img::new(rgb_buf.as_rgb(), out_w as usize, out_h as usize))
                 .map_err(|e| format!("ravif encode error: {e}"))?;

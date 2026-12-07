@@ -6,7 +6,7 @@ mod sources;
 use crate::db::{CandidateRow, MediaUpdatePatch, apply_media_update, connect_pool, load_candidates, seed_tmdb_xrefs};
 use crate::encode::{EncodedAssetSet, encode_asset_set};
 use crate::r2::R2Client;
-use crate::sources::{FetchedCandidate, fetch_candidate, load_fribb_maps};
+use crate::sources::{FetchedCandidate, FribbMaps, fetch_candidate, load_fribb_maps};
 use reqwest::Client;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -95,15 +95,22 @@ async fn main() -> Result<(), String> {
         !tmdb_api_key.is_empty()
     );
 
+    let mut fribb_maps = Arc::new(FribbMaps::default());
     if !skip_fribb {
         let cache_dir = PathBuf::from("tools/media-sync/.cache");
-        let (by_al, by_mal) = load_fribb_maps(&http_client, &cache_dir).await;
-        if !by_al.is_empty() || !by_mal.is_empty() {
-            match seed_tmdb_xrefs(&pool, &by_al, &by_mal).await {
+        let loaded = load_fribb_maps(&http_client, &cache_dir).await;
+        println!(
+            "[pipeline-rs] Fribb TMDB map loaded: {} anilist, {} mal",
+            loaded.anilist_ids.len(),
+            loaded.mal_ids.len()
+        );
+        if !loaded.by_anilist.is_empty() || !loaded.by_mal.is_empty() {
+            match seed_tmdb_xrefs(&pool, &loaded).await {
                 Ok(n) => println!("[pipeline-rs] Fribb TMDB xrefs seeded: {n}"),
                 Err(e) => eprintln!("[pipeline-rs] Fribb seed warning: {e}"),
             }
         }
+        fribb_maps = Arc::new(loaded);
     }
 
     let cooldown = Arc::new(Mutex::new(HashMap::<i64, Instant>::new()));
@@ -113,10 +120,11 @@ async fn main() -> Result<(), String> {
     while !stopping.load(Ordering::SeqCst) {
         if !skip_fribb && last_fribb_at.elapsed() >= Duration::from_secs(24 * 3600) {
             let cache_dir = PathBuf::from("tools/media-sync/.cache");
-            let (by_al, by_mal) = load_fribb_maps(&http_client, &cache_dir).await;
-            if let Ok(n) = seed_tmdb_xrefs(&pool, &by_al, &by_mal).await {
+            let loaded = load_fribb_maps(&http_client, &cache_dir).await;
+            if let Ok(n) = seed_tmdb_xrefs(&pool, &loaded).await {
                 println!("[pipeline-rs] Daily Fribb TMDB xrefs seeded: {n}");
             }
+            fribb_maps = Arc::new(loaded);
             last_fribb_at = Instant::now();
         }
 
@@ -124,7 +132,16 @@ async fn main() -> Result<(), String> {
             let mut guard = cooldown.lock().await;
             active_cooldown(&mut guard)
         };
-        let candidates = match load_candidates(&pool, 80, !tmdb_api_key.is_empty(), &excluded).await {
+        let candidates = match load_candidates(
+            &pool,
+            160,
+            !tmdb_api_key.is_empty(),
+            &excluded,
+            &fribb_maps.anilist_ids,
+            &fribb_maps.mal_ids,
+        )
+        .await
+        {
             Ok(rows) => rows,
             Err(e) => {
                 eprintln!("[pipeline-rs] Candidate query error: {e}");
@@ -154,23 +171,25 @@ async fn main() -> Result<(), String> {
         let batch_len = candidates.len();
         let cooldown_shared = Arc::clone(&cooldown);
 
-        let (fetch_tx, fetch_rx) = mpsc::channel::<FetchedCandidate>(32);
-        let (encode_tx, mut encode_rx) = mpsc::channel::<EncodedBundle>(32);
+        let (fetch_tx, fetch_rx) = mpsc::channel::<FetchedCandidate>(64);
+        let (encode_tx, mut encode_rx) = mpsc::channel::<EncodedBundle>(64);
 
         // Stage 1: Concurrent async HTTP/2 fetcher pool (TMDB + Kitsu + image masters)
         let fetch_client = http_client.clone();
         let tmdb_key_clone = tmdb_api_key.clone();
+        let fribb_clone = Arc::clone(&fribb_maps);
         let fetch_handle = tokio::spawn(async move {
-            let sem = Arc::new(Semaphore::new(24));
+            let sem = Arc::new(Semaphore::new(36));
             let mut join_handles = Vec::with_capacity(candidates.len());
             for row in candidates {
                 let permit = sem.clone().acquire_owned().await.ok();
                 let c = fetch_client.clone();
                 let key = tmdb_key_clone.clone();
+                let fm = Arc::clone(&fribb_clone);
                 let tx = fetch_tx.clone();
                 join_handles.push(tokio::spawn(async move {
                     let _permit = permit;
-                    let fetched = fetch_candidate(&c, row, &key).await;
+                    let fetched = fetch_candidate(&c, row, &key, &fm).await;
                     let _ = tx.send(fetched).await;
                 }));
             }
@@ -232,7 +251,11 @@ async fn main() -> Result<(), String> {
                             }
                         });
 
-                        let source_name = source_names.into_iter().next().unwrap_or_default();
+                        let source_name = if source_names.iter().any(|s| s == "tmdb") {
+                            "tmdb".to_string()
+                        } else {
+                            source_names.into_iter().next().unwrap_or_default()
+                        };
                         EncodedBundle {
                             row,
                             patch,
@@ -258,7 +281,7 @@ async fn main() -> Result<(), String> {
         let batch_synced = Arc::new(AtomicUsize::new(0));
         let batch_raw_bytes = Arc::new(AtomicUsize::new(0));
         let batch_avif_bytes = Arc::new(AtomicUsize::new(0));
-        let upload_sem = Arc::new(Semaphore::new(16));
+        let upload_sem = Arc::new(Semaphore::new(24));
         let mut upload_handles = Vec::new();
 
         while let Some(mut bundle) = encode_rx.recv().await {
