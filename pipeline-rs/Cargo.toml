@@ -1,0 +1,29 @@
+[package]
+name = "yozora-pipeline"
+version = "0.1.0"
+edition = "2024"
+description = "High-throughput Rust metadata & AVIF/WebP R2 media sync daemon for Yozora"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dotenvy = "0.15"
+fast_image_resize = { version = "5", features = ["image"] }
+hex = "0.4"
+hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+ravif = "0.11"
+reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls"] }
+rgb = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["derive", "postgres", "runtime-tokio", "tls-rustls"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+webp = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,50 @@
+name: Build yozora-pipeline (Release btver2)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'pipeline-rs/**'
+      - '.github/workflows/build-yozora-pipeline.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm cmake pkg-config build-essential
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pipeline-rs
+
+      - name: Run unit tests (release, btver2)
+        working-directory: pipeline-rs
+        env:
+          RUSTFLAGS: "-C target-cpu=btver2"
+          CFLAGS: "-march=btver2 -O3"
+        run: cargo test --release
+
+      - name: Build release binary (btver2)
+        working-directory: pipeline-rs
+        env:
+          RUSTFLAGS: "-C target-cpu=btver2"
+          CFLAGS: "-march=btver2 -O3"
+        run: |
+          cargo build --release
+          ldd target/release/yozora-pipeline || true
+          ls -lh target/release/yozora-pipeline
+
+      - name: Upload yozora-pipeline binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: yozora-pipeline-linux-x86_64-btver2
+          path: pipeline-rs/target/release/yozora-pipeline
+          retention-days: 7
