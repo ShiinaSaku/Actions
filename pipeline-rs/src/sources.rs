@@ -13,7 +13,51 @@ const USER_AGENT: &str = "YozoraPipelineRs/1.0 (+https://yozora.moe)";
 struct FribbEntry {
     anilist_id: Option<i32>,
     mal_id: Option<i32>,
-    themoviedb_id: Option<i32>,
+    themoviedb_id: Option<serde_json::Value>,
+}
+
+fn extract_tmdb_num(val: &serde_json::Value) -> Option<i64> {
+    if let Some(n) = val.as_i64().filter(|&v| v > 0) {
+        return Some(n);
+    }
+    if let Some(arr) = val.as_array() {
+        return arr.iter().find_map(|item| item.as_i64().filter(|&v| v > 0));
+    }
+    if let Some(s) = val.as_str() {
+        return s.trim().parse::<i64>().ok().filter(|&v| v > 0);
+    }
+    None
+}
+
+fn parse_fribb_tmdb(val: &serde_json::Value) -> Option<String> {
+    if let Some(obj) = val.as_object() {
+        if let Some(tv_id) = obj.get("tv").and_then(extract_tmdb_num) {
+            return Some(format!("tv:{tv_id}"));
+        }
+        if let Some(movie_id) = obj.get("movie").and_then(extract_tmdb_num) {
+            return Some(format!("movie:{movie_id}"));
+        }
+        return None;
+    }
+    if let Some(n) = extract_tmdb_num(val) {
+        return Some(n.to_string());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_fribb_tmdb;
+    use serde_json::json;
+
+    #[test]
+    fn parses_fribb_tmdb_variants() {
+        assert_eq!(parse_fribb_tmdb(&json!({"tv": 26209})).as_deref(), Some("tv:26209"));
+        assert_eq!(parse_fribb_tmdb(&json!({"movie": [128]})).as_deref(), Some("movie:128"));
+        assert_eq!(parse_fribb_tmdb(&json!({"tv": [62913, 999]})).as_deref(), Some("tv:62913"));
+        assert_eq!(parse_fribb_tmdb(&json!(12345)).as_deref(), Some("12345"));
+        assert_eq!(parse_fribb_tmdb(&json!(null)), None);
+    }
 }
 
 #[derive(Deserialize)]
@@ -188,8 +232,7 @@ pub async fn load_fribb_maps(
     if let Some(json) = raw {
         if let Ok(entries) = serde_json::from_str::<Vec<FribbEntry>>(&json) {
             for e in entries {
-                if let Some(tid) = e.themoviedb_id.filter(|&v| v > 0) {
-                    let s = tid.to_string();
+                if let Some(s) = e.themoviedb_id.as_ref().and_then(parse_fribb_tmdb) {
                     if let Some(aid) = e.anilist_id.filter(|&v| v > 0) {
                         by_anilist.insert(aid, s.clone());
                     }
@@ -359,14 +402,17 @@ pub async fn fetch_candidate(
     let mut tmdb_checked = false;
     if !tmdb_api_key.is_empty() && !row.tmdb_id.is_empty() {
         tmdb_checked = true;
-        let kind = if row.format.eq_ignore_ascii_case("MOVIE") {
-            "movie"
+        let (kind, tmdb_num) = if let Some(rest) = row.tmdb_id.strip_prefix("tv:") {
+            ("tv", rest)
+        } else if let Some(rest) = row.tmdb_id.strip_prefix("movie:") {
+            ("movie", rest)
+        } else if row.format.eq_ignore_ascii_case("MOVIE") {
+            ("movie", row.tmdb_id.as_str())
         } else {
-            "tv"
+            ("tv", row.tmdb_id.as_str())
         };
         let url = format!(
-            "https://api.themoviedb.org/3/{kind}/{}?api_key={tmdb_api_key}&append_to_response=images,videos&include_image_language=en,ja,null",
-            row.tmdb_id
+            "https://api.themoviedb.org/3/{kind}/{tmdb_num}?api_key={tmdb_api_key}&append_to_response=images,videos&include_image_language=en,ja,null",
         );
         if let Ok(resp) = client
             .get(&url)
