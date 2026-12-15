@@ -1,0 +1,48 @@
+name: Download Yozora originals
+on:
+  workflow_dispatch:
+    inputs:
+      ids:
+        description: One to ten space-separated AniList IDs
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  originals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - name: Test and fetch originals
+        working-directory: downloader
+        env:
+          IDS: ${{ inputs.ids }}
+        run: |
+          [[ "$IDS" =~ ^[1-9][0-9]{0,9}(" "[1-9][0-9]{0,9}){0,9}$ ]] || exit 2
+          read -ra batch <<< "$IDS"
+          go test ./...
+          go build -o yzmedia .
+          mkdir -p sources
+          ./yzmedia -download "${batch[@]}" > sources/downloads.jsonl
+      - name: Checksum and encrypt completed downloads
+        if: always() && hashFiles('downloader/sources/downloads.jsonl') != ''
+        working-directory: downloader/sources
+        run: |
+          test -s downloads.jsonl
+          find . -type f ! -name 'partial-*' -print0 | sort -z | xargs -0 sha256sum > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          tar --exclude='partial-*' -cf - . | openssl cms -encrypt -binary -aes-256-gcm -outform DER -out ../originals.cms ../recipient.pem
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('downloader/originals.cms') != ''
+        with:
+          name: originals-${{ github.run_id }}-${{ github.run_attempt }}
+          path: downloader/originals.cms
+          compression-level: 0
+          retention-days: 3
