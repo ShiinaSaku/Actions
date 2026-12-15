@@ -176,6 +176,13 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: yozora-media ANILIST_ID ...")
 		os.Exit(2)
 	}
+	if *pack != 0 {
+		if err := buildPack(ids, *pack); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	downloads := make(chan []job, 4)
 	ready := make(chan []job, 2)
 	errs := make(chan error)

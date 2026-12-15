@@ -3,15 +3,19 @@ on:
   workflow_dispatch:
     inputs:
       ids:
-        description: One to ten space-separated AniList IDs
+        description: Space-separated AniList IDs (up to 8000)
         required: true
         type: string
+      target:
+        description: Unique validated JPEG/PNG originals to build (0 for normal downloads)
+        type: number
+        default: 0
 permissions:
   contents: read
 jobs:
   originals:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,19 +27,23 @@ jobs:
       - name: Test and fetch originals
         working-directory: downloader
         env:
+          TARGET: ${{ inputs.target }}
           IDS: ${{ inputs.ids }}
         run: |
-          [[ "$IDS" =~ ^[1-9][0-9]{0,9}(" "[1-9][0-9]{0,9}){0,9}$ ]] || exit 2
+          [[ "$IDS" =~ ^[0-9\ ]+$ ]] || exit 2
           read -ra batch <<< "$IDS"
+          [[ "$TARGET" =~ ^[0-9]+$ ]]
+          (( TARGET <= 5000 && ${#batch[@]} <= 8000 ))
           go test ./...
           go build -o yzmedia .
           mkdir -p sources
-          ./yzmedia -download "${batch[@]}" > sources/downloads.jsonl
+          ./yzmedia -download -pack "$TARGET" "${batch[@]}" > sources/downloads.jsonl
       - name: Checksum and encrypt completed downloads
         if: always() && hashFiles('downloader/sources/downloads.jsonl') != ''
         working-directory: downloader/sources
         run: |
           test -s downloads.jsonl
+          echo "Originals in manifest: $(wc -l < downloads.jsonl)" >> "$GITHUB_STEP_SUMMARY"
           find . -type f ! -name 'partial-*' -print0 | sort -z | xargs -0 sha256sum > ../SHA256SUMS
           mv ../SHA256SUMS .
           tar --exclude='partial-*' -cf - . | openssl cms -encrypt -binary -aes-256-gcm -outform DER -out ../originals.cms ../recipient.pem
