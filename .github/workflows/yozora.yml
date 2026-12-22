@@ -1,0 +1,470 @@
+name: Yozora raw archive
+on:
+  push:
+    paths: ['.github/workflows/yozora.yml']
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [latest, pinned]
+        default: latest
+        description: Latest available versions or the December 22 snapshot
+      host:
+        type: choice
+        description: Optional poster host authorized for download
+        default: none
+        options: [none, cdn.myanimelist.net, cdn.anime-planet.com, cdn.animenewsnetwork.com, cdn.anisearch.com, media.kitsu.app, s4.anilist.co, cdn.anidb.net, u.livechart.me, simkl.in]
+      offset:
+        type: number
+        default: 0
+        description: Skip this many URLs on that host
+      count:
+        type: number
+        default: 50
+        description: URLs to request (1 to 500, 128 MiB retained image budget)
+permissions: {}
+concurrency:
+  group: yozora-raw
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      MODE: ${{ inputs.mode || 'latest' }}
+      HOST: ${{ inputs.host || 'none' }}
+      OFFSET: ${{ inputs.offset || '0' }}
+      COUNT: ${{ inputs.count || '50' }}
+    steps:
+      - name: Download originals and prepare poster lists
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir output
+          cd output
+          cat > pinned.json <<'YOZORA_EOF'
+          [
+            {
+              "path": "aod/anidb-minified.json.zst",
+              "url": "https://github.com/ipkpjersi/anime-offline-database/releases/download/2026-51/anidb-minified.json.zst",
+              "sha256": "4f11f85b6f3ed40eccc9041e29f0bb8cf5b32a98ae0881298ec5afa96130344e",
+              "size": 5700
+            },
+            {
+              "path": "aod/anilist-minified.json.zst",
+              "url": "https://github.com/ipkpjersi/anime-offline-database/releases/download/2026-51/anilist-minified.json.zst",
+              "sha256": "ef35a4b03895f8f1ee76179ccd78ba4c043c2e9e96f31459ae9af7051465229e",
+              "size": 137738
+            },
+            {
+              "path": "aod/anime-offline-database.jsonl.zst",
+              "url": "https://github.com/ipkpjersi/anime-offline-database/releases/download/2026-51/anime-offline-database.jsonl.zst",
+              "sha256": "b0af19023089319392196ab346806e6a2d16b3c3ab47816e54a747d008ee6938",
+              "size": 6182745
+            },
+            {
+              "path": "aod/animenewsnetwork-minified.json.zst",
+              "url": "https://github.com/ipkpjersi/anime-offline-database/releases/download/2026-51/animenewsnetwork-minified.json.zst",
+              "sha256": "b95a5937918f77aaecc8a9ede72b9741dccdccd2aeae28db02e483e2bc59220e",
+              "size": 257
+            },
+            {
+              "path": "aod/kitsu-minified.json.zst",
+              "url": "https://github.com/ipkpjersi/anime-offline-database/releases/download/2026-51/kitsu-minified.json.zst",
+              "sha256": "5b411dcc427c877015571834b50076ea5b24b7fae2fb4668827323944b504096",
+              "size": 15476
+            },
+            {
+              "path": "aod/myanimelist-minified.json.zst",
+              "url": "https://github.com/ipkpjersi/anime-offline-database/releases/download/2026-51/myanimelist-minified.json.zst",
+              "sha256": "f03c489de22ac3f90dcac69e2faa8901b954bee554a58abc63e5b8ad9d1a757b",
+              "size": 26548
+            },
+            {
+              "path": "athanasso/anime-offline-database-minified.json",
+              "url": "https://github.com/athanasso/anime-offline-database/releases/download/2026-51/anime-offline-database-minified.json",
+              "sha256": "52d24851fde81bcfee701b4091bd33106f35377c23d0f0181c60704eb238733b",
+              "size": 59471832
+            },
+            {
+              "path": "anibridge/mappings.json.zst",
+              "url": "https://github.com/anibridge/anibridge-mappings/releases/download/v3/mappings.json.zst",
+              "sha256": "97149a4364d58854e722ecc25284fa23fc55b4a597546a1b02449a6b7bdba9e9",
+              "size": 1708484
+            },
+            {
+              "path": "anibridge/provenance.zip",
+              "url": "https://github.com/anibridge/anibridge-mappings/releases/download/v3/provenance.zip",
+              "sha256": "3d2804662442b61cce37f567a439718a6245bc38646c7b7dee58484aedea0687",
+              "size": 2186569
+            },
+            {
+              "path": "anibridge/stats.json",
+              "url": "https://github.com/anibridge/anibridge-mappings/releases/download/v3/stats.json",
+              "sha256": "3b7410d358dfd8784067e3d3e91db3a81bfc981a9b412d95491c4007e18140bf",
+              "size": 3717
+            },
+            {
+              "path": "anibridge/stats.md",
+              "url": "https://github.com/anibridge/anibridge-mappings/releases/download/v3/stats.md",
+              "sha256": "05759cda207ffc9d6de046c5d9b7ed4603fc37a04b733a0a4ae6e8aa5a05fea7",
+              "size": 4777
+            },
+            {
+              "path": "fribb/LICENSE",
+              "url": "https://raw.githubusercontent.com/Fribb/anime-lists/4b8fc52709eee467b4c07f45be59303dce972f5d/LICENSE",
+              "sha256": "607680718977f6f6c9607972afd98f208573f19251315ed1362a8589b51beaf5",
+              "size": 25278
+            },
+            {
+              "path": "fribb/README.md",
+              "url": "https://raw.githubusercontent.com/Fribb/anime-lists/4b8fc52709eee467b4c07f45be59303dce972f5d/README.md",
+              "sha256": "a0cfa1a699622d014283473e11141eec52273f5fe1f230109b35ecb479d3246e",
+              "size": 8411
+            },
+            {
+              "path": "fribb/anime-list-full.json",
+              "url": "https://raw.githubusercontent.com/Fribb/anime-lists/4b8fc52709eee467b4c07f45be59303dce972f5d/anime-list-full.json",
+              "sha256": "0ed7d6bc051d98d91f3c007d749b9aefe1f415bb1baad63a6dbc0bb2f34a2c5e",
+              "size": 7556830
+            },
+            {
+              "path": "anime-lists/README.md",
+              "url": "https://raw.githubusercontent.com/Anime-Lists/anime-lists/1923512762886da335e2ca39adfa19e624f76a5e/README.md",
+              "sha256": "ddd185b23755ee0f0dce5ecdfd9552d82c83f08f98ae2513afc3f3a0f6b96e9b",
+              "size": 12236
+            },
+            {
+              "path": "anime-lists/anime-list-full.xml",
+              "url": "https://raw.githubusercontent.com/Anime-Lists/anime-lists/1923512762886da335e2ca39adfa19e624f76a5e/anime-list-full.xml",
+              "sha256": "51174256153879eba80ccb22cc8ac3756d97b8a194ff450903dc4d8d4f5058b5",
+              "size": 1719710
+            },
+            {
+              "path": "anime-lists/anime-list-master.xml",
+              "url": "https://raw.githubusercontent.com/Anime-Lists/anime-lists/1923512762886da335e2ca39adfa19e624f76a5e/anime-list-master.xml",
+              "sha256": "a6c3b3db62757dfe9dcdfe18c16ea3dfe641b12615af7449e54f237004af07d6",
+              "size": 3553442
+            },
+            {
+              "path": "anime-lists/anime-list-todo.xml",
+              "url": "https://raw.githubusercontent.com/Anime-Lists/anime-lists/1923512762886da335e2ca39adfa19e624f76a5e/anime-list-todo.xml",
+              "sha256": "7430fede406f819a97cefd85fde51cbcc627812de0b68e7689ea359e9a1f8926",
+              "size": 1175318
+            },
+            {
+              "path": "anime-lists/anime-list-unknown.xml",
+              "url": "https://raw.githubusercontent.com/Anime-Lists/anime-lists/1923512762886da335e2ca39adfa19e624f76a5e/anime-list-unknown.xml",
+              "sha256": "8aed43db1b6539a9a356737c8e6a46155b4b4680ab31fb47d8d1361179493d7c",
+              "size": 53
+            },
+            {
+              "path": "anime-lists/anime-list.xml",
+              "url": "https://raw.githubusercontent.com/Anime-Lists/anime-lists/1923512762886da335e2ca39adfa19e624f76a5e/anime-list.xml",
+              "sha256": "51174256153879eba80ccb22cc8ac3756d97b8a194ff450903dc4d8d4f5058b5",
+              "size": 1719710
+            },
+            {
+              "path": "anime-lists/anime-movieset-list.xml",
+              "url": "https://raw.githubusercontent.com/Anime-Lists/anime-lists/1923512762886da335e2ca39adfa19e624f76a5e/anime-movieset-list.xml",
+              "sha256": "ab330d34d9e4bbf49a1f5c3d69894c53d2619f4735309ab9946c126f76df1cf8",
+              "size": 36504
+            },
+            {
+              "path": "anime-lists/animetitles.xml",
+              "url": "https://raw.githubusercontent.com/Anime-Lists/anime-lists/1923512762886da335e2ca39adfa19e624f76a5e/animetitles.xml",
+              "sha256": "f1cddfeff64ac3309f29e8231eede51b4a2c86b57df569f81d973c59284b46d6",
+              "size": 8298302
+            },
+            {
+              "path": "anibridge/LICENSE",
+              "url": "https://raw.githubusercontent.com/anibridge/anibridge-mappings/a7ed36e0cf77cba5ae5aa350bde488d7a89b7dc6/LICENSE",
+              "sha256": "0d605a147691205baf9112a8bc608c828348de7dc99e557ceff41e1a02b5c98f",
+              "size": 1066
+            },
+            {
+              "path": "anibridge/README.md",
+              "url": "https://raw.githubusercontent.com/anibridge/anibridge-mappings/a7ed36e0cf77cba5ae5aa350bde488d7a89b7dc6/README.md",
+              "sha256": "4928c3cc6edebd61c823e17ce728b393001f6be0884b8573636a86c72d50040f",
+              "size": 10547
+            },
+            {
+              "path": "anibridge/mappings.edits.yaml",
+              "url": "https://raw.githubusercontent.com/anibridge/anibridge-mappings/a7ed36e0cf77cba5ae5aa350bde488d7a89b7dc6/mappings.edits.yaml",
+              "sha256": "c83f97594c9656aebf8d169e1f23c5e53fb411a42bc44b7993a2bd8b1ea70023",
+              "size": 311511
+            },
+            {
+              "path": "anibridge/mappings.schema.json",
+              "url": "https://raw.githubusercontent.com/anibridge/anibridge-mappings/a7ed36e0cf77cba5ae5aa350bde488d7a89b7dc6/mappings.schema.json",
+              "sha256": "8fbd788413bec74d8e93888d542fba88bebe94842d121db7b9abdec730fae5be",
+              "size": 1683
+            },
+            {
+              "path": "bangumi/dist/data.json",
+              "url": "https://raw.githubusercontent.com/bangumi-data/bangumi-data/944393097698826b166fe0e6ae2a78a24c486c12/dist/data.json",
+              "sha256": "84db755e04df9ff9730bcaf71391045637f12d765f34ed2e69415195745db33c",
+              "size": 7992303
+            },
+            {
+              "path": "bangumi/README.md",
+              "url": "https://raw.githubusercontent.com/bangumi-data/bangumi-data/944393097698826b166fe0e6ae2a78a24c486c12/README.md",
+              "sha256": "a0c63e61aa3a00780afe0c67cb53faf0f8c7a6bef31cd23b007c78526242558f",
+              "size": 1876
+            },
+            {
+              "path": "aod/LICENSE",
+              "url": "https://raw.githubusercontent.com/ipkpjersi/anime-offline-database/2026-51/LICENSE",
+              "sha256": "b618196160182d36789b352f8bc21ca645f049295bf8690eed4bd668ff391330",
+              "size": 28214
+            },
+            {
+              "path": "athanasso/LICENSE",
+              "url": "https://raw.githubusercontent.com/athanasso/anime-offline-database/main/LICENSE",
+              "sha256": "05ba154a27eeb81940385d278f8b7cd6f37729df050a3a9803113f686fbd40d4",
+              "size": 25275
+            },
+            {
+              "path": "athanasso/README.md",
+              "url": "https://raw.githubusercontent.com/athanasso/anime-offline-database/main/README.md",
+              "sha256": "329df4bb53896f71e311b2eddfc726550391e290c833103b11651f59b8e52f90",
+              "size": 3372
+            }
+          ]
+          YOZORA_EOF
+          cat > download.py <<'YOZORA_EOF'
+          #!/usr/bin/env python3
+          """Read-only upstream, opaque local files. Python 3.9+ and curl."""
+          import argparse,concurrent.futures as futures,hashlib,json,os,re,shutil,subprocess,sys,threading,time
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          home=Path(__file__).resolve().parent
+          p=argparse.ArgumentParser(description=__doc__)
+          p.add_argument('--dest',type=Path,default=home/'archive')
+          p.add_argument('--jobs',type=int,choices=range(1,17),default=6)
+          p.add_argument('--verify',action='store_true')
+          p.add_argument('--images',type=Path,help='Only download authorized HTTPS image URLs, one per line')
+          p.add_argument('--budget-mib',type=int,default=2048,help='Limit stored image bytes per list')
+          a=p.parse_args()
+          os.umask(0o077)
+          root=a.dest.expanduser().resolve()
+          root.mkdir(parents=True,exist_ok=True)
+          import fcntl
+          lock=open(root/'.download.lock','a')
+          try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+          except BlockingIOError:sys.exit('Another download is using this directory')
+          def digest(file):
+           h=hashlib.sha256()
+           with file.open('rb') as f:
+            for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
+           return h.hexdigest()
+          def unique_images():
+           seen=set()
+           for url in a.images.read_text().splitlines():
+            url=url.strip()
+            if not url or url.startswith('#') or url in seen:continue
+            u=urlsplit(url)
+            if u.scheme!='https' or not u.hostname or u.username or u.password:sys.exit('Only public HTTPS URLs without credentials')
+            seen.add(url)
+            name=hashlib.sha256(url.encode()).hexdigest()
+            yield dict(path='images/'+name[:2]+'/'+name,url=url)
+          rows=list(unique_images()) if a.images else json.loads((home/'sources.json').read_text())
+          limits={urlsplit(x['url']).hostname:threading.Semaphore(2 if a.images else 4) for x in rows}
+          guard=threading.Lock()
+          used=0
+          def fetch(x):
+           global used
+           name=x['path'];target=(root/name).resolve()
+           if root not in target.parents:raise ValueError('Unsafe path')
+           part=target.with_name(target.name+'.part')
+           receipt=target.with_name(target.name+'.receipt.json')
+           url=x['url'];sha=x.get('sha256')
+           if a.images and receipt.is_file():sha=json.loads(receipt.read_text())['sha256']
+           if target.exists():
+            if not sha or digest(target)!=sha:raise ValueError('existing file failed verification, preserved')
+            if a.images:
+             with guard:used+=target.stat().st_size
+            return 'verified',0
+           if a.verify:raise ValueError('missing')
+           target.parent.mkdir(parents=True,exist_ok=True)
+           cap=x.get('size',32*1024**2)
+           with limits[urlsplit(url).hostname]:
+            for attempt in range(3):
+             if part.exists() and part.stat().st_size==cap and sha and digest(part)==sha:break
+             if part.exists() and part.stat().st_size>=cap:part.unlink()
+             resume=bool(sha) and part.exists() and part.stat().st_size>0
+             cmd=['curl','-q','-fsS','--proto','=https','--proto-redir','=https','--connect-timeout','15','--speed-limit','512','--speed-time','45','--max-time','600','--max-filesize',str(cap),'-H','Accept-Encoding: identity','-w','%{http_code} %{content_type}','-o',str(part)]
+             if resume:cmd+=['-C','-']
+             res=subprocess.run(cmd+['--',url],capture_output=True,text=True)
+             status,_,kind=res.stdout.partition(' ')
+             if res.returncode==0 and status==('206' if resume else '200') and part.is_file():
+              if a.images and not kind.startswith('image/'):
+               part.unlink();raise ValueError('non-image response')
+              if part.stat().st_size and (not sha or digest(part)==sha):break
+              part.unlink()
+             elif status=='429':raise ValueError('rate limited; retry later')
+             elif resume and (res.returncode==33 or status in ('200','416')):part.unlink(missing_ok=True)
+             elif status.startswith('4'):raise ValueError('HTTP '+status)
+             time.sleep(2**attempt)
+            else:raise ValueError('transfer or hash failure, retry later')
+            size=part.stat().st_size
+            if a.images:
+             with guard:
+              if used+size>a.budget_mib*1024**2:
+               part.unlink();raise ValueError('image budget reached')
+              used+=size
+             temp=receipt.with_suffix('.tmp')
+             temp.write_text(json.dumps(dict(url=url,size=size,sha256=digest(part))))
+             temp.replace(receipt)
+            part.replace(target)
+            return 'saved',size
+          def worker(x):
+           try:return fetch(x)
+           except Exception as e:return 'ERROR '+str(e),0
+          if not a.verify and not a.images:
+           need=sum(x['size'] for x in rows if not (root/x['path']).exists())
+           if shutil.disk_usage(root).free<need:sys.exit('Not enough free space')
+          start=time.monotonic();total=bad=0
+          with futures.ThreadPoolExecutor(a.jobs) as pool:
+           it=iter(rows);running={}
+           def schedule():
+            row=next(it,None)
+            if row:running[pool.submit(worker,row)]=row
+           for _ in range(a.jobs):schedule()
+           done=0;stop=False
+           while running:
+            f=next(futures.as_completed(running));row=running.pop(f);state,n=f.result()
+            total+=n;done+=1;bad+=state.startswith('ERROR')
+            print(f'[{done}/{len(rows)}] {state} {row["path"]} {n:,} B',flush=True)
+            if 'budget reached' in state or 'rate limited' in state:stop=True
+            if not stop:schedule()
+          elapsed=max(time.monotonic()-start,.001)
+          print(f'{total:,} new file bytes, {elapsed:.1f}s, {total/elapsed/1e6:.2f} MB/s, {bad} failed, {len(rows)-done} deferred')
+          sys.exit(int(bool(bad)))
+          YOZORA_EOF
+          cat > prepare.py <<'YOZORA_EOF'
+          import collections,json,subprocess,re,hashlib,sys
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          root=Path(sys.argv[1])
+          q=Path('queues'); q.mkdir(exist_ok=True)
+          seen=set();hosts=collections.Counter();mal=set()
+          with (q/'references.jsonl').open('w') as refs:
+           for src,rows in [('aod',map(json.loads,subprocess.check_output(['zstd','-dc',str(root/'aod/anime-offline-database.jsonl.zst')]).splitlines()[1:])),('athanasso',json.loads((root/'athanasso/anime-offline-database-minified.json').read_bytes())['data'])]:
+            groups=collections.defaultdict(list)
+            for i,r in enumerate(rows,1):
+             u=r.get('picture') or '';host=urlsplit(u).hostname
+             if urlsplit(u).scheme!='https' or not re.fullmatch('[a-z0-9.-]+',host):continue
+             if host not in ['cdn.anidb.net', 'cdn.anime-planet.com', 'cdn.animenewsnetwork.com', 'cdn.anisearch.com', 'cdn.myanimelist.net', 'media.kitsu.app', 's4.anilist.co', 'simkl.in', 'u.livechart.me'] or not u.startswith('https://'+host+'/') or any(c.isspace() for c in u):continue
+             refs.write(json.dumps(dict(source=src,record=i,url=u,object=hashlib.sha256(u.encode()).hexdigest()))+'\n')
+             if u in seen:continue
+             seen.add(u);hosts[host]+=1
+             category=src
+             if host=='cdn.myanimelist.net':
+              k=re.sub(r'(\d)l?\.(webp|jpg|jpeg|png)$',r'\1',urlsplit(u).path)
+              if src=='aod':mal.add(k)
+              elif k in mal:category='possible-variants'
+             groups[category,host].append(u)
+            for (c,h),urls in groups.items():
+             (q/c).mkdir(exist_ok=True)
+             (q/c/(h+'.txt')).write_text('\n'.join(urls)+'\n')
+          print(hosts)
+          YOZORA_EOF
+          cat > collect.py <<'YOZORA_EOF'
+          allowed=['cdn.anidb.net', 'cdn.anime-planet.com', 'cdn.animenewsnetwork.com', 'cdn.anisearch.com', 'cdn.myanimelist.net', 'media.kitsu.app', 's4.anilist.co', 'simkl.in', 'u.livechart.me']
+          import hashlib,json,os,subprocess,sys,re,shutil
+          from pathlib import Path
+          from functools import lru_cache
+          from urllib.parse import urlsplit,quote
+          from concurrent.futures import ThreadPoolExecutor
+          @lru_cache(None)
+          def api(path):
+           return json.loads(subprocess.check_output(['curl','-q','-fsSL','--max-time','35','--retry','2','https://api.github.com/repos/'+path]))
+          def update(old):
+           x=old.copy()
+           _,owner,project,ref,*rest=urlsplit(x['url']).path.split('/')
+           repo=owner+'/'+project
+           if ref=='releases':
+            release=api(repo+'/releases/latest')
+            asset=next(i for i in release['assets'] if i['name']==rest[-1])
+            assert re.fullmatch('sha256:[a-f0-9]{64}',asset['digest'])
+            assert asset['browser_download_url'].startswith('https://github.com/'+repo+'/releases/download/')
+            x.update(url=asset['browser_download_url'],size=asset['size'],sha256=asset['digest'][7:])
+           else:
+            if owner=='ipkpjersi':
+             ref=quote(api(repo+'/releases/latest')['tag_name'],safe='')
+            else:
+             ref=api(repo+'/commits?per_page=1')[0]['sha']
+             assert re.fullmatch('[a-f0-9]{40}',ref)
+            x.update(url='https://raw.githubusercontent.com/'+repo+'/'+ref+'/'+'/'.join(rest),sha256=None,size=40000000)
+           return x
+          def fetch(x):
+           dest=Path('archive')/x['path']
+           dest.parent.mkdir(parents=True,exist_ok=True)
+           if not 0<x['size']<=150000000:raise ValueError('size bound')
+           if dest.exists() and x['sha256'] and hashlib.sha256(dest.read_bytes()).hexdigest()==x['sha256']:return x
+           part=dest.with_suffix(dest.suffix+'.part')
+           try:
+            subprocess.run(['curl','-q','-fsSL','--proto','=https','--proto-redir','=https','--retry','2','--max-time','180','--max-filesize',str(x['size']),'-o',str(part),x['url']],check=True)
+            size=part.stat().st_size
+            digest=hashlib.sha256(part.read_bytes()).hexdigest()
+            if not size or (x['sha256'] and (digest!=x['sha256'] or size!=x['size'])):raise ValueError('hash or length mismatch')
+            part.replace(dest)
+            return dict(x,size=size,sha256=digest)
+           finally:part.unlink(missing_ok=True)
+          rows=json.load(open('pinned.json'))
+          warn=[]
+          def resolve(old):
+           if os.environ['MODE']=='latest':
+            try:return update(old)
+            except Exception as e:warn.append(old['path']+' pinned fallback: '+str(e))
+           return old
+          jobs=[resolve(x) for x in rows]
+          def attempt(pair):
+           old,x=pair
+           try:return fetch(x)
+           except Exception as e:
+            if old==x:raise
+            warn.append(old['path']+' pinned fallback: '+str(e))
+            return fetch(old)
+          with ThreadPoolExecutor(6) as pool:actual=list(pool.map(attempt,zip(rows,jobs)))
+          Path('sources.json').write_text(json.dumps(actual,indent=2))
+          Path('fallbacks.txt').write_text('\n'.join(warn)+'\n')
+          for msg in warn:print('::warning::'+msg.split(':')[0])
+          subprocess.run([sys.executable,'prepare.py','archive'],check=True)
+          host=os.environ['HOST']
+          offset=int(os.environ['OFFSET']); count=int(os.environ['COUNT'])
+          if offset<0 or not 1<=count<=500:sys.exit('Invalid batch')
+          files=sorted(Path('queues').glob('*/*.txt'))
+          total=sum(len(f.read_text().splitlines()) for f in files)
+          report=f'## Yozora raw archive\n\n{len(actual)} original files, {sum(x["size"] for x in actual):,} bytes, {total:,} poster URLs including possible variants. Pinned fallbacks: {len(warn)}.\n'
+          status=0
+          if host!='none':
+           if host not in allowed:sys.exit('Unknown host')
+           urls=[u for folder in ['aod','athanasso'] for f in [Path('queues')/folder/(host+'.txt')] if f.exists() for u in f.read_text().splitlines()]
+           batch=urls[offset:offset+count]
+           if not batch:sys.exit('Empty batch. Check host and offset.')
+           Path('batch.txt').write_text('\n'.join(batch)+'\n')
+           status=subprocess.call([sys.executable,'download.py','--images','batch.txt','--dest','artwork','--jobs','2','--budget-mib','128'])
+           saved=len(list(Path('artwork').rglob('*.receipt.json')))
+           report+=f'\n{host} offset {offset}, saved {saved}/{len(batch)} posters.\n'
+          for f in Path('.').rglob('*.part'):f.unlink()
+          Path('report.md').write_text(report)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write(report)
+          with open('SHA256SUMS','w') as out:
+           for f in sorted(Path('.').rglob('*')):
+            if f.is_file() and f.name!='SHA256SUMS' and not f.name.startswith('.'):
+             print(hashlib.sha256(f.read_bytes()).hexdigest(),' '+str(f),file=out)
+          sys.exit(status)
+          YOZORA_EOF
+          python3 collect.py
+      - name: Upload raw files and receipts
+        if: always() && hashFiles('output/SHA256SUMS') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yozora-raw-${{ github.run_id }}-${{ github.run_attempt }}
+          path: output/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 5
