@@ -1,48 +1,440 @@
-name: Yozora raw archive
+name: Yozora full release
 on:
-  push:
-    paths: ['.github/workflows/yozora.yml']
   workflow_dispatch:
     inputs:
       mode:
+        description: Source revisions
         type: choice
         options: [latest, pinned]
         default: latest
-        description: Latest available versions or the December 22 snapshot
-      host:
-        type: choice
-        description: Optional poster host authorized for download
-        default: none
-        options: [none, cdn.myanimelist.net, cdn.anime-planet.com, cdn.animenewsnetwork.com, cdn.anisearch.com, media.kitsu.app, s4.anilist.co, cdn.anidb.net, u.livechart.me, simkl.in]
-      offset:
-        type: number
-        default: 0
-        description: Skip this many URLs on that host
-      count:
-        type: number
-        default: 50
-        description: URLs to request (1 to 500, 128 MiB retained image budget)
-permissions: {}
+      stills:
+        description: Include TMDB episode stills where a season is mapped (more time and storage)
+        type: boolean
+        default: true
+      authorized:
+        description: I have permission to archive the selected providers in this private project
+        type: boolean
+        required: true
+        default: false
+permissions:
+  contents: write
 concurrency:
-  group: yozora-raw
+  group: yozora-release
   cancel-in-progress: false
+env:
+  GH_REPO: ${{ github.repository }}
+  TAG: yozora-${{ github.run_id }}
+  PYTHONDONTWRITEBYTECODE: '1'
 jobs:
-  collect:
+  inventory:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      MODE: ${{ inputs.mode || 'latest' }}
-      HOST: ${{ inputs.host || 'none' }}
-      OFFSET: ${{ inputs.offset || '0' }}
-      COUNT: ${{ inputs.count || '50' }}
+    timeout-minutes: 60
+    outputs:
+      rev: ${{ steps.save.outputs.rev }}
+      rid: ${{ steps.save.outputs.rid }}
+      matrix: ${{ steps.save.outputs.matrix }}
     steps:
-      - name: Download originals and prepare poster lists
-        shell: bash
+      - name: Check scope
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+          AUTHORIZED: ${{ inputs.authorized }}
+        run: |
+          if [[ "$PRIVATE" != true || "$AUTHORIZED" != true ]]; then
+            echo "::error::Use a private repository and confirm archive permissions."
+            exit 1
+          fi
+      - name: Fetch all six datasets and generate the inventory
+        env:
+          MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
-          mkdir output
-          cd output
-          cat > pinned.json <<'YOZORA_EOF'
+          mkdir -p export/private
+          cd export
+          cat > inventory.py <<'YOZORA_FILE'
+          import json,hashlib,os,zipfile,shutil
+          from pathlib import Path
+          from collections import defaultdict
+          def load(p):return json.loads(Path(p).read_bytes())
+          def write(p,v):
+           p=Path(p);p.parent.mkdir(exist_ok=True,parents=True)
+           p.write_text(json.dumps(v,ensure_ascii=False,separators=(',',':'))+'\n')
+          def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+          def make():
+           base=Path('cdn/v1')
+           jobs=[{} for _ in range(64)]
+           ext=defaultdict(list)
+           for f in sorted((base/'lookup').glob('*.json')):
+            for k,v in load(f).items():
+             provider,i=k.split(':');ext[v].append((provider,i))
+           urls={key:url for key,url,_ in map(json.loads,open('private/poster-map.jsonl'))}
+           for f in sorted((base/'titles').glob('*.json')):
+            for k,r in load(f).items():
+             ids=dict(ext[k])
+             m=r['links'].get('fribb',{}).get('data',{})
+             tm=m.get('themoviedb_id') or {}
+             route=None
+             if m.get('type')=='TV' and type(tm.get('tv')) is int:route='tv/'+str(tm['tv'])
+             movies=tm.get('movie')
+             if m.get('type')=='MOVIE' and isinstance(movies,list) and len(movies)==1 and type(movies[0]) is int:route='movie/'+str(movies[0])
+             season=(m.get('season') or {}).get('tmdb')
+             jobs[int(k[:2],16)%64][k]=dict(title=r['anime']['title'],ids=ids,poster=urls.get(k),tmdb=route,season=season if type(season) is int else None,tvdb=m.get('tvdb_id') if m.get('type')=='TV' else None)
+           assert sum(map(len,jobs))==load('cdn/manifest.json')['stats']['base']
+           for n,job in enumerate(jobs):write('queue/%02d.json'%n,job)
+           write('plan.json',dict(counts=list(map(len,jobs)),sources=sha('private/sources.json'),queues=[sha('queue/%02d.json'%n) for n in range(64)]))
+           print('Queue',sum(map(len,jobs)),min(map(len,jobs)),max(map(len,jobs)))
+          def bundle():
+           with zipfile.ZipFile('catalog.zip','w',zipfile.ZIP_DEFLATED,compresslevel=4) as z:
+            for folder in ['private/archive','cdn/v1/episodes','cdn/v1/lookup']:
+             for f in sorted(Path(folder).rglob('*')):
+              if f.is_file():z.write(f)
+            for f in Path('cdn/v1').glob('*'):
+             if f.is_file():z.write(f)
+            for f in ['private/sources.json','private/review.jsonl','private/fallbacks.txt','private/poster-map.jsonl','plan.json','private/client.mjs']:z.write(f)
+          if __name__=='__main__':make();bundle()
+          YOZORA_FILE
+          cat > worker.py <<'YOZORA_FILE'
+          from inventory import *
+          import sys,time,re,threading,subprocess,tempfile
+          from urllib.parse import urlsplit
+          from concurrent.futures import ThreadPoolExecutor
+          allowed={'cdn.myanimelist.net','cdn.anime-planet.com','cdn.animenewsnetwork.com','cdn.anisearch.com','media.kitsu.app','s4.anilist.co','cdn.anidb.net','u.livechart.me','simkl.in','assets.fanart.tv','image.tmdb.org','media.kitsu.io'}
+          tmdb=os.getenv('TMDB_TOKEN','')
+          fan=os.getenv('FANART_KEY','')
+          gates=defaultdict(threading.Lock)
+          after=defaultdict(float)
+          disabled=set()
+          failures=defaultdict(int)
+          def fetch(url,kind):
+           u=urlsplit(url);host=u.hostname
+           if u.scheme!='https' or u.netloc!=host or any(c.isspace() for c in url):raise ValueError('unsafe_url')
+           if kind=='img' and host not in allowed:raise ValueError('unknown_host')
+           headers=[]
+           if host=='api.themoviedb.org':headers=['-H','Authorization: Bearer '+tmdb]
+           if host=='webservice.fanart.tv':headers=['-H','api-key: '+fan]
+           for retry in range(3):
+            with gates[host]:
+             if host in disabled:raise ValueError('provider_paused')
+             delay=after[host]-time.monotonic()
+             if delay>90:raise ValueError('cooldown')
+             if delay>0:time.sleep(delay)
+             after[host]=time.monotonic()+{'api.jikan.moe':2.3,'kitsu.io':0.8,'webservice.fanart.tv':1.1,'api.themoviedb.org':0.4}.get(host,0.3)
+            with tempfile.TemporaryDirectory() as temp:
+             out=Path(temp)/'body';head=Path(temp)/'head'
+             res=subprocess.run(['curl','-q','-sS','--proto','=https','--connect-timeout','10','--max-time','45','--max-filesize','25165824','-D',str(head),'-o',str(out),'-w','%{response_code}',*headers,'--',url],capture_output=True,text=True)
+             code=res.stdout.strip()
+             if code=='200' and not res.returncode:
+              failures[host]=0
+              return out.read_bytes()
+             if code in ('000','500','502','503','504'):
+              with gates[host]:
+               failures[host]+=1
+               if failures[host]>=8:
+                after[host]=time.monotonic()+300
+                failures[host]=0
+                raise ValueError('temporary_outage')
+             if code=='401' or (code=='403' and headers):disabled.add(host)
+             if code=='429':
+              m=re.search(r'(?im)^retry-after:\s*(\d+)',head.read_text(errors='ignore'))
+              with gates[host]:after[host]=time.monotonic()+(int(m[1]) if m else 30)
+             elif code not in ('000','408','500','502','503','504'):break
+             else:time.sleep(2**retry)
+           raise ValueError('http_'+code+'_curl_'+str(res.returncode))
+          def ext(b):
+           if b.startswith(b'\xff\xd8\xff'):return 'jpg'
+           if b.startswith(b'\x89PNG\r\n\x1a\n'):return 'png'
+           if b[:4]==b'RIFF' and b[8:12]==b'WEBP':return 'webp'
+           if b[4:12]==b'ftypavif':return 'avif'
+           raise ValueError('unexpected_format')
+          def enrich(pair):
+           k,j=pair
+           result=dict(metadata={},images={},errors=[])
+           chunks={}
+           candidates=defaultdict(list)
+           def api(name,url,expected=None):
+            try:
+             raw=fetch(url,'json');r=json.loads(raw)
+             if not isinstance(r,dict) or r.get('error') or r.get('success') is False:raise ValueError('bad_payload')
+             if expected is not None and str(expected)!=str(r.get('id')):raise ValueError('wrong_id')
+             if name=='kitsu' and str(r['data']['id'])!=j['ids']['kitsu']:raise ValueError('wrong_id')
+             if name=='jikan' and str(r['data']['mal_id'])!=j['ids']['mal']:raise ValueError('wrong_id')
+             path='private/responses/'+k+'/'+name+'.json'
+             chunks[path]=raw
+             result['metadata'][name]=dict(path=path,url=url,sha256=hashlib.sha256(raw).hexdigest())
+             return r
+            except (ValueError,KeyError,TypeError) as e:
+             result['errors'].append([name,str(e)[:80]]);return {}
+           def add(kind,url):
+            if isinstance(url,str) and url and url not in candidates[kind]:candidates[kind].append(url)
+           def tm(kind,p):
+            if p and re.fullmatch(r'/[a-zA-Z0-9_-]+\.(jpg|png|webp)',p):add(kind,'https://image.tmdb.org/t/p/original'+p)
+           def tmimages(d,prefix=''):
+            tm(prefix+'poster',d.get('poster_path'));tm(prefix+'backdrop',d.get('backdrop_path'))
+            for typ in ('posters','backdrops','logos'):
+             for a in (d.get('images') or {}).get(typ,[])[:3]:tm(prefix+typ[:-1],a.get('file_path'))
+           ids=j['ids'];route=j.get('tmdb')
+           if ids.get('kitsu'):
+            a=(api('kitsu','https://kitsu.io/api/edge/anime/'+ids['kitsu']).get('data') or {}).get('attributes') or {}
+            for key,typ in [('posterImage','poster'),('coverImage','backdrop')]:
+             v=a.get(key) or {};add(typ,v.get('original') or v.get('large'))
+           if ids.get('mal'):
+            a=api('jikan','https://api.jikan.moe/v4/anime/'+ids['mal']+'/full').get('data') or {}
+            add('poster',((a.get('images') or {}).get('jpg') or {}).get('large_image_url'))
+           if route and tmdb:
+            base='https://api.themoviedb.org/3/'+route
+            d=api('tmdb',base+'?append_to_response=credits,images,external_ids,keywords,videos',route.split('/')[1])
+            tmimages(d)
+            if route.startswith('tv/') and j.get('season') is not None:
+             s=api('season',base+'/season/'+str(j['season'])+'?append_to_response=images,credits')
+             if s and s.get('season_number')==j['season']:
+              tmimages(s,'season-')
+              if os.getenv('STILLS')=='true':
+               for episode in s.get('episodes',[]):
+                if type(episode.get('episode_number')) is int:tm('tmdb-s%d-e%d'%(j['season'],episode['episode_number']),episode.get('still_path'))
+           if fan:
+            path='tv/'+str(j['tvdb']) if type(j.get('tvdb')) is int else route.replace('movie/','movies/') if route and route.startswith('movie/') else None
+            if path:
+             a=api('fanart','https://webservice.fanart.tv/v3/'+path)
+             for field,typ in [('hdtvlogo','logo'),('hdmovielogo','logo'),('clearlogo','logo'),('tvbanner','banner'),('moviebanner','banner'),('showbackground','backdrop'),('moviebackground','backdrop'),('tvposter','poster'),('movieposter','poster')]:
+              for v in (a.get(field) or [])[:3]:add(typ,v.get('url'))
+           add('poster',j.get('poster'))
+           for kind,urls in candidates.items():
+            for url in urls:
+             try:
+              raw=fetch(url,'img')
+              suffix=ext(raw)
+              h=hashlib.sha256(raw).hexdigest()
+              path='cdn/v1/art/'+k+'/'+kind+'-'+h+'.'+suffix
+              chunks[path]=raw;result['images'][kind]=dict(path=path[4:],sha256=h,url=url,size=len(raw));break
+             except ValueError as e:result['errors'].append([kind,urlsplit(url).hostname,str(e)[:80]])
+           return k,result,chunks
+          def run(n):
+           queue='queue/%02d.json'%n
+           assert sha(queue)==load('plan.json')['queues'][n]
+           jobs=load(queue)
+           report={};parts=[];z=None;size=0
+           def seal(z):
+            z.close()
+            p=Path(z.filename)
+            if p.stat().st_size>=2**31:raise ValueError('oversize part')
+            parts.append(dict(name=p.name,size=p.stat().st_size,sha256=sha(p)))
+           def safe(pair):
+            try:return enrich(pair)
+            except (KeyError,TypeError,AttributeError,ValueError,IndexError) as e:
+             return pair[0],dict(images={},metadata={},errors=[['schema',type(e).__name__]]),{}
+           def save(item):
+            nonlocal z,size
+            k,r,files=item
+            for path,b in files.items():
+             if z is None or size+len(b)>1500000000:
+              if z:seal(z)
+              if len(parts)>=12:raise RuntimeError('release part budget exceeded')
+              if shutil.disk_usage('.').free<1800000000:raise RuntimeError('low runner storage')
+              z=zipfile.ZipFile('media-%02d-%02d.zip'%(n,len(parts)),'w');size=0
+             size+=len(b);z.writestr(path,b,compress_type=zipfile.ZIP_DEFLATED if path.endswith('.json') else zipfile.ZIP_STORED)
+            report[k]=r
+           with ThreadPoolExecutor(6) as pool:
+            pairs=list(jobs.items())
+            for i in range(0,len(pairs),12):
+             for item in pool.map(safe,pairs[i:i+12]):save(item)
+             if i%60==0:print(n,len(report),'of',len(jobs),flush=True)
+           if z:seal(z)
+           assert set(report)==set(jobs)
+           if not parts:raise RuntimeError('No data downloaded for entire shard')
+           write('receipt-%02d.json'%n,dict(queue=sha(queue),parts=parts,results=report))
+          if __name__=='__main__':run(int(sys.argv[1]))
+          YOZORA_FILE
+          cat > publish.py <<'YOZORA_FILE'
+          from inventory import *
+          import subprocess,sys,time
+          tag=os.environ['TAG']
+          def upload(path):
+           for i in range(3):
+            if not subprocess.call(['gh','release','upload',tag,str(path),'--clobber']):return
+            time.sleep(4*2**i)
+           sys.exit('Upload failed '+str(path))
+          if sys.argv[1]=='worker':
+           n=int(sys.argv[2]);receipt='receipt-%02d.json'%n
+           for part in load(receipt)['parts']:upload(part['name'])
+           upload(receipt)
+          else:
+           path=Path('restore.py')
+           path.write_text(path.read_text().replace('REPO_PLACEHOLDER',os.environ['GH_REPO']).replace('TAG_PLACEHOLDER',tag).replace('DIGEST_PLACEHOLDER',sha('parts.json')))
+           for name in ['mapping.zip','coverage.json','parts.json','restore.py']:upload(name)
+           subprocess.run(['gh','release','edit',tag,'--notes-file','notes.md','--draft=false','--target',os.environ['REV']],check=True)
+          YOZORA_FILE
+          cat > finalize.py <<'YOZORA_FILE'
+          from inventory import *
+          import os,subprocess,collections
+          def finish(assets):
+           plan=load('plan.json');results={};files={};tally=collections.Counter()
+           def check(p):
+            remote=assets[p['name']]
+            if remote['size']!=p['size'] or remote['digest']!='sha256:'+p['sha256']:raise ValueError('Mismatched release asset '+p['name'])
+            files[p['name']]=dict(p,id=remote['id'])
+           check(load('catalog-info.json'))
+           for n,h in enumerate(plan['queues']):
+            name='receipt-%02d.json'%n
+            r=load(name)
+            if sha(name)!=assets[name]['digest'].removeprefix('sha256:'):raise ValueError('bad receipt digest')
+            q='queue/%02d.json'%n
+            assert r['queue']==h==sha(q)
+            assert set(r['results'])==set(load(q)) and not set(results).intersection(r['results'])
+            for i,p in enumerate(r['parts']):
+             assert p['name']=='media-%02d-%02d.zip'%(n,i)
+             check(p)
+            results.update(r['results'])
+           write('private/receipts.json',results)
+           stats=load('cdn/manifest.json');seen=set()
+           missing=open('missing.jsonl','w')
+           for f in sorted(Path('cdn/v1/titles').glob('*.json')):
+            shard=load(f)
+            for key,item in shard.items():
+             r=results[key];assert key not in seen;seen.add(key)
+             images={k:v['path'] for k,v in r['images'].items()}
+             item['artwork']=images;item['poster']=images.get('poster')
+             item['richSources']=sorted(r['metadata'])
+             for p in item['richSources']:tally[p]+=1
+             for typ in images:tally['stills' if typ.startswith('tmdb-') else typ]+=1
+             if not images.get('poster'):tally['missingPoster']+=1
+             if not r['metadata']:tally['noAdditionalMetadata']+=1
+             if r['errors']:tally['withErrors']+=1
+             if r['errors'] or not images.get('poster') or not r['metadata']:
+              print(json.dumps(dict(id=key,poster=bool(item['poster']),metadata=item['richSources'],errors=r['errors'])),file=missing)
+            write(f,shard)
+           missing.close()
+           assert seen==set(results) and len(seen)==stats['stats']['base']
+           stats['stats'].update(posterFiles=tally['poster'],coverage=tally,attempted=len(seen))
+           write('cdn/manifest.json',stats)
+           write('coverage.json',stats['stats'])
+           with zipfile.ZipFile('mapping.zip','w',zipfile.ZIP_DEFLATED,compresslevel=4) as z:
+            for f in sorted(Path('cdn/v1/titles').glob('*.json')):z.write(f)
+            for f in ['cdn/manifest.json','private/receipts.json','missing.jsonl','coverage.json']:z.write(f)
+           write('parts.json',dict(files=list(files.values()),mapping=sha('mapping.zip'),count=len(seen),sourceRevision=os.getenv('REV')))
+           Path('notes.md').write_text('# Yozora raw release\n\nProcessed %d titles. Missing posters: %d. No additional API metadata: %d. Titles with request errors: %d.\n\nDownload restore.py and run it with Python 3.10+ and authenticated gh. This is a private build. Check missing.jsonl, source terms and artwork permissions before public distribution. Raw JSON is under private/responses.\n\n'%(len(seen),tally['missingPoster'],tally['noAdditionalMetadata'],tally['withErrors'])+'Fallbacks: '+Path('private/fallbacks.txt').read_text()[:1800])
+           print(tally)
+          if __name__=='__main__':
+           repo=os.environ['GH_REPO'];release=os.environ['RID']
+           url=f'repos/{repo}/releases/{release}/assets?per_page=100'
+           pages=json.loads(subprocess.check_output(['gh','api','--paginate','--slurp',url]))
+           assets={a['name']:a for page in pages for a in page if a['state']=='uploaded'}
+           for n in range(64):
+            name='receipt-%02d.json'%n
+            with open(name,'wb') as f:subprocess.run(['gh','api','-H','Accept: application/octet-stream',f"repos/{repo}/releases/assets/{assets[name]['id']}"],stdout=f,check=True)
+           finish(assets)
+          YOZORA_FILE
+          cat > restore.py <<'YOZORA_FILE'
+          """Run with python3 restore.py in a fresh folder after gh auth login."""
+          import json,sys,hashlib,shutil,subprocess,zipfile
+          from pathlib import Path
+          repo='REPO_PLACEHOLDER'
+          tag='TAG_PLACEHOLDER'
+          digest='DIGEST_PLACEHOLDER'
+          def sha(f):
+           h=hashlib.sha256()
+           with f.open('rb') as b:
+            for data in iter(lambda:b.read(1024*1024),b''):h.update(data)
+           return h.hexdigest()
+          def get(name,expected,asset=None):
+           f=Path(name)
+           if not f.exists() or sha(f)!=expected:
+            tmp=Path(name+'.part')
+            if asset:
+             with tmp.open('wb') as stream:
+              subprocess.run(['gh','api','-H','Accept: application/octet-stream',f'repos/{repo}/releases/assets/{asset}'],stdout=stream,check=True)
+            else:
+             subprocess.run(['gh','release','download',tag,'-R',repo,'--pattern',name,'--output',str(tmp),'--clobber'],check=True)
+            if sha(tmp)!=expected:sys.exit('Bad digest: '+name)
+            tmp.replace(f)
+           return f
+          parts=json.loads(get('parts.json',digest).read_bytes())
+          root=Path(tag);root.mkdir(exist_ok=True)
+          for item in parts['files']+[dict(name='mapping.zip',sha256=parts['mapping'])]:
+           name=item['name'];print(name,flush=True)
+           marker=root/('.done-'+item['sha256'])
+           if marker.exists():continue
+           f=get(name,item['sha256'],item.get('id'))
+           with zipfile.ZipFile(f) as archive:
+            for info in archive.infolist():
+             if root.resolve() not in (root/info.filename).resolve().parents:sys.exit('Unsafe path')
+            archive.extractall(root)
+           marker.touch()
+           if '--keep' not in sys.argv:f.unlink()
+          r=json.loads((root/'private/receipts.json').read_bytes())
+          assert len(r)==parts['count']
+          seen=set()
+          for f in (root/'cdn/v1/titles').glob('*.json'):
+           for k,row in json.loads(f.read_bytes()).items():
+            data=r[k];seen.add(k)
+            assert row['artwork']=={a:v['path'] for a,v in data['images'].items()}
+            for group,base in [('images',root/'cdn'),('metadata',root)]:
+             for v in data[group].values():
+              if sha(base/v['path'])!=v['sha256']:sys.exit('Missing or damaged '+v['path'])
+          assert seen==set(r)
+          print('Verified',len(r),'records in',root)
+          YOZORA_FILE
+          cat > private/collect.py <<'YOZORA_FILE'
+          allowed=['cdn.anidb.net', 'cdn.anime-planet.com', 'cdn.animenewsnetwork.com', 'cdn.anisearch.com', 'cdn.myanimelist.net', 'media.kitsu.app', 's4.anilist.co', 'simkl.in', 'u.livechart.me']
+          import hashlib,json,os,subprocess,sys,re,shutil
+          from pathlib import Path
+          from functools import lru_cache
+          from urllib.parse import urlsplit,quote
+          from concurrent.futures import ThreadPoolExecutor
+          @lru_cache(None)
+          def api(path):
+           return json.loads(subprocess.check_output(['curl','-q','-fsSL','--max-time','35','--retry','2','https://api.github.com/repos/'+path]))
+          def update(old):
+           x=old.copy()
+           _,owner,project,ref,*rest=urlsplit(x['url']).path.split('/')
+           repo=owner+'/'+project
+           if ref=='releases':
+            release=api(repo+'/releases/latest')
+            asset=next(i for i in release['assets'] if i['name']==rest[-1])
+            assert re.fullmatch('sha256:[a-f0-9]{64}',asset['digest'])
+            assert asset['browser_download_url'].startswith('https://github.com/'+repo+'/releases/download/')
+            x.update(url=asset['browser_download_url'],size=asset['size'],sha256=asset['digest'][7:])
+           else:
+            if owner=='ipkpjersi':
+             ref=quote(api(repo+'/releases/latest')['tag_name'],safe='')
+            else:
+             ref=api(repo+'/commits?per_page=1')[0]['sha']
+             assert re.fullmatch('[a-f0-9]{40}',ref)
+            x.update(url='https://raw.githubusercontent.com/'+repo+'/'+ref+'/'+'/'.join(rest),sha256=None,size=40000000)
+           return x
+          def fetch(x):
+           dest=Path('archive')/x['path']
+           dest.parent.mkdir(parents=True,exist_ok=True)
+           if not 0<x['size']<=150000000:raise ValueError('size bound')
+           if dest.exists() and x['sha256'] and hashlib.sha256(dest.read_bytes()).hexdigest()==x['sha256']:return x
+           part=dest.with_suffix(dest.suffix+'.part')
+           try:
+            subprocess.run(['curl','-q','-fsSL','--proto','=https','--proto-redir','=https','--retry','2','--max-time','180','--max-filesize',str(x['size']),'-o',str(part),x['url']],check=True)
+            size=part.stat().st_size
+            digest=hashlib.sha256(part.read_bytes()).hexdigest()
+            if not size or (x['sha256'] and (digest!=x['sha256'] or size!=x['size'])):raise ValueError('hash or length mismatch')
+            part.replace(dest)
+            return dict(x,size=size,sha256=digest)
+           finally:part.unlink(missing_ok=True)
+          rows=json.load(open('pinned.json'))
+          warn=[]
+          def resolve(old):
+           if os.environ['MODE']=='latest':
+            try:return update(old)
+            except Exception as e:warn.append(old['path']+' pinned fallback: '+str(e))
+           return old
+          jobs=[resolve(x) for x in rows]
+          def attempt(pair):
+           old,x=pair
+           try:return fetch(x)
+           except Exception as e:
+            if old==x:raise
+            warn.append(old['path']+' pinned fallback: '+str(e))
+            return fetch(old)
+          with ThreadPoolExecutor(6) as pool:actual=list(pool.map(attempt,zip(rows,jobs)))
+          Path('sources.json').write_text(json.dumps(actual,indent=2))
+          Path('fallbacks.txt').write_text('\n'.join(warn)+'\n')
+          for msg in warn:print('::warning::'+msg.split(':')[0])
+          YOZORA_FILE
+          cat > private/pinned.json <<'YOZORA_FILE'
           [
             {
               "path": "aod/anidb-minified.json.zst",
@@ -231,240 +623,221 @@ jobs:
               "size": 3372
             }
           ]
-          YOZORA_EOF
-          cat > download.py <<'YOZORA_EOF'
-          #!/usr/bin/env python3
-          """Read-only upstream, opaque local files. Python 3.9+ and curl."""
-          import argparse,concurrent.futures as futures,hashlib,json,os,re,shutil,subprocess,sys,threading,time
+          YOZORA_FILE
+          cat > private/build.py <<'YOZORA_FILE'
           from pathlib import Path
-          from urllib.parse import urlsplit
-
-          home=Path(__file__).resolve().parent
-          p=argparse.ArgumentParser(description=__doc__)
-          p.add_argument('--dest',type=Path,default=home/'archive')
-          p.add_argument('--jobs',type=int,choices=range(1,17),default=6)
-          p.add_argument('--verify',action='store_true')
-          p.add_argument('--images',type=Path,help='Only download authorized HTTPS image URLs, one per line')
-          p.add_argument('--budget-mib',type=int,default=2048,help='Limit stored image bytes per list')
-          a=p.parse_args()
-          os.umask(0o077)
-          root=a.dest.expanduser().resolve()
-          root.mkdir(parents=True,exist_ok=True)
-          import fcntl
-          lock=open(root/'.download.lock','a')
-          try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-          except BlockingIOError:sys.exit('Another download is using this directory')
-          def digest(file):
-           h=hashlib.sha256()
-           with file.open('rb') as f:
-            for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
-           return h.hexdigest()
-          def unique_images():
-           seen=set()
-           for url in a.images.read_text().splitlines():
-            url=url.strip()
-            if not url or url.startswith('#') or url in seen:continue
-            u=urlsplit(url)
-            if u.scheme!='https' or not u.hostname or u.username or u.password:sys.exit('Only public HTTPS URLs without credentials')
-            seen.add(url)
-            name=hashlib.sha256(url.encode()).hexdigest()
-            yield dict(path='images/'+name[:2]+'/'+name,url=url)
-          rows=list(unique_images()) if a.images else json.loads((home/'sources.json').read_text())
-          limits={urlsplit(x['url']).hostname:threading.Semaphore(2 if a.images else 4) for x in rows}
-          guard=threading.Lock()
-          used=0
-          def fetch(x):
-           global used
-           name=x['path'];target=(root/name).resolve()
-           if root not in target.parents:raise ValueError('Unsafe path')
-           part=target.with_name(target.name+'.part')
-           receipt=target.with_name(target.name+'.receipt.json')
-           url=x['url'];sha=x.get('sha256')
-           if a.images and receipt.is_file():sha=json.loads(receipt.read_text())['sha256']
-           if target.exists():
-            if not sha or digest(target)!=sha:raise ValueError('existing file failed verification, preserved')
-            if a.images:
-             with guard:used+=target.stat().st_size
-            return 'verified',0
-           if a.verify:raise ValueError('missing')
-           target.parent.mkdir(parents=True,exist_ok=True)
-           cap=x.get('size',32*1024**2)
-           with limits[urlsplit(url).hostname]:
-            for attempt in range(3):
-             if part.exists() and part.stat().st_size==cap and sha and digest(part)==sha:break
-             if part.exists() and part.stat().st_size>=cap:part.unlink()
-             resume=bool(sha) and part.exists() and part.stat().st_size>0
-             cmd=['curl','-q','-fsS','--proto','=https','--proto-redir','=https','--connect-timeout','15','--speed-limit','512','--speed-time','45','--max-time','600','--max-filesize',str(cap),'-H','Accept-Encoding: identity','-w','%{http_code} %{content_type}','-o',str(part)]
-             if resume:cmd+=['-C','-']
-             res=subprocess.run(cmd+['--',url],capture_output=True,text=True)
-             status,_,kind=res.stdout.partition(' ')
-             if res.returncode==0 and status==('206' if resume else '200') and part.is_file():
-              if a.images and not kind.startswith('image/'):
-               part.unlink();raise ValueError('non-image response')
-              if part.stat().st_size and (not sha or digest(part)==sha):break
-              part.unlink()
-             elif status=='429':raise ValueError('rate limited; retry later')
-             elif resume and (res.returncode==33 or status in ('200','416')):part.unlink(missing_ok=True)
-             elif status.startswith('4'):raise ValueError('HTTP '+status)
-             time.sleep(2**attempt)
-            else:raise ValueError('transfer or hash failure, retry later')
-            size=part.stat().st_size
-            if a.images:
-             with guard:
-              if used+size>a.budget_mib*1024**2:
-               part.unlink();raise ValueError('image budget reached')
-              used+=size
-             temp=receipt.with_suffix('.tmp')
-             temp.write_text(json.dumps(dict(url=url,size=size,sha256=digest(part))))
-             temp.replace(receipt)
-            part.replace(target)
-            return 'saved',size
-          def worker(x):
-           try:return fetch(x)
-           except Exception as e:return 'ERROR '+str(e),0
-          if not a.verify and not a.images:
-           need=sum(x['size'] for x in rows if not (root/x['path']).exists())
-           if shutil.disk_usage(root).free<need:sys.exit('Not enough free space')
-          start=time.monotonic();total=bad=0
-          with futures.ThreadPoolExecutor(a.jobs) as pool:
-           it=iter(rows);running={}
-           def schedule():
-            row=next(it,None)
-            if row:running[pool.submit(worker,row)]=row
-           for _ in range(a.jobs):schedule()
-           done=0;stop=False
-           while running:
-            f=next(futures.as_completed(running));row=running.pop(f);state,n=f.result()
-            total+=n;done+=1;bad+=state.startswith('ERROR')
-            print(f'[{done}/{len(rows)}] {state} {row["path"]} {n:,} B',flush=True)
-            if 'budget reached' in state or 'rate limited' in state:stop=True
-            if not stop:schedule()
-          elapsed=max(time.monotonic()-start,.001)
-          print(f'{total:,} new file bytes, {elapsed:.1f}s, {total/elapsed/1e6:.2f} MB/s, {bad} failed, {len(rows)-done} deferred')
-          sys.exit(int(bool(bad)))
-          YOZORA_EOF
-          cat > prepare.py <<'YOZORA_EOF'
-          import collections,json,subprocess,re,hashlib,sys
-          from pathlib import Path
-          from urllib.parse import urlsplit
-          root=Path(sys.argv[1])
-          q=Path('queues'); q.mkdir(exist_ok=True)
-          seen=set();hosts=collections.Counter();mal=set()
-          with (q/'references.jsonl').open('w') as refs:
-           for src,rows in [('aod',map(json.loads,subprocess.check_output(['zstd','-dc',str(root/'aod/anime-offline-database.jsonl.zst')]).splitlines()[1:])),('athanasso',json.loads((root/'athanasso/anime-offline-database-minified.json').read_bytes())['data'])]:
-            groups=collections.defaultdict(list)
-            for i,r in enumerate(rows,1):
-             u=r.get('picture') or '';host=urlsplit(u).hostname
-             if urlsplit(u).scheme!='https' or not re.fullmatch('[a-z0-9.-]+',host):continue
-             if host not in ['cdn.anidb.net', 'cdn.anime-planet.com', 'cdn.animenewsnetwork.com', 'cdn.anisearch.com', 'cdn.myanimelist.net', 'media.kitsu.app', 's4.anilist.co', 'simkl.in', 'u.livechart.me'] or not u.startswith('https://'+host+'/') or any(c.isspace() for c in u):continue
-             refs.write(json.dumps(dict(source=src,record=i,url=u,object=hashlib.sha256(u.encode()).hexdigest()))+'\n')
-             if u in seen:continue
-             seen.add(u);hosts[host]+=1
-             category=src
-             if host=='cdn.myanimelist.net':
-              k=re.sub(r'(\d)l?\.(webp|jpg|jpeg|png)$',r'\1',urlsplit(u).path)
-              if src=='aod':mal.add(k)
-              elif k in mal:category='possible-variants'
-             groups[category,host].append(u)
-            for (c,h),urls in groups.items():
-             (q/c).mkdir(exist_ok=True)
-             (q/c/(h+'.txt')).write_text('\n'.join(urls)+'\n')
-          print(hosts)
-          YOZORA_EOF
-          cat > collect.py <<'YOZORA_EOF'
-          allowed=['cdn.anidb.net', 'cdn.anime-planet.com', 'cdn.animenewsnetwork.com', 'cdn.anisearch.com', 'cdn.myanimelist.net', 'media.kitsu.app', 's4.anilist.co', 'simkl.in', 'u.livechart.me']
-          import hashlib,json,os,subprocess,sys,re,shutil
-          from pathlib import Path
-          from functools import lru_cache
-          from urllib.parse import urlsplit,quote
-          from concurrent.futures import ThreadPoolExecutor
-          @lru_cache(None)
-          def api(path):
-           return json.loads(subprocess.check_output(['curl','-q','-fsSL','--max-time','35','--retry','2','https://api.github.com/repos/'+path]))
-          def update(old):
-           x=old.copy()
-           _,owner,project,ref,*rest=urlsplit(x['url']).path.split('/')
-           repo=owner+'/'+project
-           if ref=='releases':
-            release=api(repo+'/releases/latest')
-            asset=next(i for i in release['assets'] if i['name']==rest[-1])
-            assert re.fullmatch('sha256:[a-f0-9]{64}',asset['digest'])
-            assert asset['browser_download_url'].startswith('https://github.com/'+repo+'/releases/download/')
-            x.update(url=asset['browser_download_url'],size=asset['size'],sha256=asset['digest'][7:])
-           else:
-            if owner=='ipkpjersi':
-             ref=quote(api(repo+'/releases/latest')['tag_name'],safe='')
-            else:
-             ref=api(repo+'/commits?per_page=1')[0]['sha']
-             assert re.fullmatch('[a-f0-9]{40}',ref)
-            x.update(url='https://raw.githubusercontent.com/'+repo+'/'+ref+'/'+'/'.join(rest),sha256=None,size=40000000)
-           return x
-          def fetch(x):
-           dest=Path('archive')/x['path']
-           dest.parent.mkdir(parents=True,exist_ok=True)
-           if not 0<x['size']<=150000000:raise ValueError('size bound')
-           if dest.exists() and x['sha256'] and hashlib.sha256(dest.read_bytes()).hexdigest()==x['sha256']:return x
-           part=dest.with_suffix(dest.suffix+'.part')
-           try:
-            subprocess.run(['curl','-q','-fsSL','--proto','=https','--proto-redir','=https','--retry','2','--max-time','180','--max-filesize',str(x['size']),'-o',str(part),x['url']],check=True)
-            size=part.stat().st_size
-            digest=hashlib.sha256(part.read_bytes()).hexdigest()
-            if not size or (x['sha256'] and (digest!=x['sha256'] or size!=x['size'])):raise ValueError('hash or length mismatch')
-            part.replace(dest)
-            return dict(x,size=size,sha256=digest)
-           finally:part.unlink(missing_ok=True)
-          rows=json.load(open('pinned.json'))
-          warn=[]
-          def resolve(old):
-           if os.environ['MODE']=='latest':
-            try:return update(old)
-            except Exception as e:warn.append(old['path']+' pinned fallback: '+str(e))
-           return old
-          jobs=[resolve(x) for x in rows]
-          def attempt(pair):
-           old,x=pair
-           try:return fetch(x)
-           except Exception as e:
-            if old==x:raise
-            warn.append(old['path']+' pinned fallback: '+str(e))
-            return fetch(old)
-          with ThreadPoolExecutor(6) as pool:actual=list(pool.map(attempt,zip(rows,jobs)))
-          Path('sources.json').write_text(json.dumps(actual,indent=2))
-          Path('fallbacks.txt').write_text('\n'.join(warn)+'\n')
-          for msg in warn:print('::warning::'+msg.split(':')[0])
-          subprocess.run([sys.executable,'prepare.py','archive'],check=True)
-          host=os.environ['HOST']
-          offset=int(os.environ['OFFSET']); count=int(os.environ['COUNT'])
-          if offset<0 or not 1<=count<=500:sys.exit('Invalid batch')
-          files=sorted(Path('queues').glob('*/*.txt'))
-          total=sum(len(f.read_text().splitlines()) for f in files)
-          report=f'## Yozora raw archive\n\n{len(actual)} original files, {sum(x["size"] for x in actual):,} bytes, {total:,} poster URLs including possible variants. Pinned fallbacks: {len(warn)}.\n'
-          status=0
-          if host!='none':
-           if host not in allowed:sys.exit('Unknown host')
-           urls=[u for folder in ['aod','athanasso'] for f in [Path('queues')/folder/(host+'.txt')] if f.exists() for u in f.read_text().splitlines()]
-           batch=urls[offset:offset+count]
-           if not batch:sys.exit('Empty batch. Check host and offset.')
-           Path('batch.txt').write_text('\n'.join(batch)+'\n')
-           status=subprocess.call([sys.executable,'download.py','--images','batch.txt','--dest','artwork','--jobs','2','--budget-mib','128'])
-           saved=len(list(Path('artwork').rglob('*.receipt.json')))
-           report+=f'\n{host} offset {offset}, saved {saved}/{len(batch)} posters.\n'
-          for f in Path('.').rglob('*.part'):f.unlink()
-          Path('report.md').write_text(report)
-          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write(report)
-          with open('SHA256SUMS','w') as out:
-           for f in sorted(Path('.').rglob('*')):
-            if f.is_file() and f.name!='SHA256SUMS' and not f.name.startswith('.'):
-             print(hashlib.sha256(f.read_bytes()).hexdigest(),' '+str(f),file=out)
-          sys.exit(status)
-          YOZORA_EOF
-          python3 collect.py
-      - name: Upload raw files and receipts
-        if: always() && hashFiles('output/SHA256SUMS') != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          from collections import defaultdict,Counter
+          import json,subprocess,hashlib,shutil,re,os
+          os.chdir(Path(__file__).resolve().parent)
+          A=Path('archive')
+          C=Path('../cdn')
+          if C.exists(): raise SystemExit('Move old cdn/ aside before rebuilding')
+          V=C/'v1'
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def enc(x):return json.dumps(x,ensure_ascii=False,separators=(',',':'),allow_nan=False)
+          def write(path,obj):
+           path.parent.mkdir(parents=True,exist_ok=True)
+           path.write_text(enc(obj)+'\n')
+          def z(p):return subprocess.check_output(['zstd','-dc',str(A/p)])
+          def read(p):return json.loads((A/p).read_bytes())
+          manifest=json.load(open('sources.json'))
+          for f in manifest:
+           if sha((A/f['path']).read_bytes())!=f['sha256']:raise ValueError(f['path'])
+          lines=z('aod/anime-offline-database.jsonl.zst').splitlines()
+          meta=json.loads(lines[0])
+          rows=list(map(json.loads,lines[1:]));del lines
+          domains={'anilist.co/anime':'anilist','myanimelist.net/anime':'mal','kitsu.app/anime':'kitsu','anidb.net/anime':'anidb','livechart.me/anime':'livechart','anisearch.com/anime':'anisearch','simkl.com/anime':'simkl'}
+          def ids(r):
+           out=set()
+           for url in r['sources']:
+            prefix,_,i=url.removeprefix('https://').rpartition('/')
+            if prefix in domains and i.isdecimal():out.add(domains[prefix]+':'+i)
+           return out
+          def provider(t):return t.split(':')[0]
+          def unique(s):return len(set(map(provider,s)))==len(s)
+          owners=defaultdict(set);records={};keys={};audit=open('review.jsonl','w')
+          def review(source,pos,why,links):
+           print(enc(dict(source=source,row=pos,reason=why,owners=sorted(links))),file=audit)
+          posters=open('poster-map.jsonl','w')
+          for pos,r in enumerate(rows,1):
+           k=sha(enc(sorted(r['sources'])).encode())[:24]
+           if k in records:raise ValueError('Duplicate source set')
+           s=keys[k]=ids(r)
+           for t in s:owners[t].add(k)
+           record={a:b for a,b in r.items() if a not in ('picture','thumbnail','relations','relatedAnime')}
+           records[k]=dict(anime=record,links={},poster=None,sourceRow=pos)
+           if r.get('picture'):print(enc([k,r['picture'],sha(r['picture'].encode())]),file=posters)
+          posters.close()
+          lookup={};bad=set()
+          for k,s in keys.items():
+           if not unique(s) or any(len(owners[t])!=1 for t in s):
+            bad.add(k);review('aod',records[k]['sourceRow'],'conflict',[k]);continue
+           for t in sorted(s):lookup[t]=k
+          counts={}
+          def attach(name,seq,get,kind):
+           status=Counter();candidates=defaultdict(list)
+           for pos,item in enumerate(seq,1):
+            s=get(item);matches=set().union(*(owners.get(t,set()) for t in s))
+            reason='unmatched'
+            if len(matches)==1:
+             k=next(iter(matches));base=records[k]['anime']
+             if k in bad or not unique(s|keys[k]):reason='conflict'
+             elif len(s&keys[k])<2:reason='weak'
+             elif kind and item.get('type')!=base['type']:reason='format'
+             elif name=='alternate' and any(x and y and x!=y for x,y in [(item.get('episodes'),base.get('episodes')),(item.get('animeSeason',{}).get('year'),base['animeSeason'].get('year'))]):reason='metadata'
+             else:
+              candidates[k].append((pos,item,sorted(s&keys[k])));continue
+            elif matches:reason='conflict'
+            status[reason]+=1;review(name,pos,reason,matches)
+           for k,values in candidates.items():
+            if len(values)!=1:
+             for pos,_,_ in values:review(name,pos,'multiple',[k]);status['multiple']+=1
+             continue
+            pos,item,agree=values[0]
+            if name=='alternate':item={a:v for a,v in item.items() if a in ('title','synonyms','studios','tags','animeSeason','episodes')}
+            records[k]['links'][name]=dict(row=pos,agree=agree,data=item)
+            status['linked']+=1
+           assert sum(status.values())==len(seq)
+           counts[name]=dict(status)
+          attach('fribb',read('fribb/anime-list-full.json'),lambda r:{p+':'+str(r[p+'_id']) for p in domains.values() if type(r.get(p+'_id')) is int},True)
+          attach('alternate',read('athanasso/anime-offline-database-minified.json')['data'],ids,True)
+          attach('bangumi',read('bangumi/dist/data.json')['items'],lambda r:{s['site'].lower()+':'+str(s['id']) for s in r['sites'] if s['site'].lower() in domains.values() and str(s.get('id')).isdecimal()},False)
+          audit.close()
+          def shard(name,data):
+           buckets=defaultdict(dict)
+           for k,v in data.items():buckets[sha(k.encode())[:2]][k]=v
+           for b,obj in buckets.items():write(V/name/(b+'.json'),obj)
+           assert sum(map(len,buckets.values()))==len(data)
+          # Exact source descriptors retain all episode ranges and scopes.
+          ep=json.loads(z('anibridge/mappings.json.zst'));info=ep.pop('$meta')
+          shard('episodes',ep)
+          for desc in ep:
+           k=lookup.get(desc)
+           if k:records[k].setdefault('episodeKeys',[]).append(desc)
+          shard('titles',records);shard('lookup',lookup)
+          write(V/'index.json',[[k,r['anime']['title'],r['anime']['animeSeason'].get('year'),r['anime']['type']] for k,r in records.items()])
+          for t,k in lookup.items():assert t in keys[k] and k not in bad and len(owners[t])==1
+          for name in ['aod','fribb','athanasso','anibridge']:
+           shutil.copyfile(A/name/'LICENSE',V/(name+'-LICENSE.txt'))
+          (V/'NOTICE.txt').write_text("""Yozora v1. Derived catalog database offered under ODbL 1.0. Changes include selective joins, new indexes, field selection and sharding.
+          Anime Offline Database by manami-project, ipkpjersi and athanasso, and Fribb/anime-lists. See bundled ODbL and DbCL notices.
+          Schedule data adapted from bangumi-data https://github.com/bangumi-data/bangumi-data CC BY 4.0 https://creativecommons.org/licenses/by/4.0/
+          Episode mappings from AniBridge. See bundled MIT notice. Upstream locations and revisions are in sources.json.
+          All database shards are available in machine-readable JSON. The licenses do not grant rights to third-party artwork.
+          """)
+          write(V/'sources.json',manifest)
+          stats=dict(base=len(records),duplicateOrAmbiguousBase=len(bad),lookup=len(lookup),joins=counts,episodes=len(ep),episodeMeta=info,posterFiles=0)
+          write(C/'manifest.json',dict(version='v1',date=meta['lastUpdate'],shard='first two lowercase hex digits of SHA256(UTF8(key))',notice='v1/NOTICE.txt',stats=stats))
+          print(enc(stats))
+          YOZORA_FILE
+          cat > private/client.mjs <<'YOZORA_FILE'
+          export function yozora(root) {
+            const base = new URL(root.endsWith("/") ? root : root + "/");
+            const json = async path => {
+              const res = await fetch(new URL(path, base));
+              if (!res.ok) throw new Error(path + " HTTP " + res.status);
+              return res.json();
+            };
+            async function get(type, key) {
+              const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
+              const shard = new Uint8Array(digest)[0].toString(16).padStart(2,"0");
+              const data = await json("v1/" + type + "/" + shard + ".json");
+              return Object.hasOwn(data,key) ? data[key] : null;
+            }
+            return {
+              index: () => json("v1/index.json"),
+              episodeRules: descriptor => get("episodes",descriptor),
+              title: id => get("titles",id),
+              async byProvider(provider, id) {
+                const key = await get("lookup",provider + ":" + id);
+                return key ? {id:key,...await get("titles",key)} : null;
+              },
+              poster: record => record?.poster ? new URL(record.poster,base).href : null
+            };
+          }
+          YOZORA_FILE
+          (cd private && python3 collect.py)
+          python3 private/build.py
+          python3 inventory.py
+          python3 -c "from inventory import *;write('catalog-info.json',dict(name='catalog.zip',size=Path('catalog.zip').stat().st_size,sha256=sha('catalog.zip')))"
+      - id: save
+        name: Commit repository JSON first and open a draft release
+        working-directory: export
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git init -q -b yozora-data
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add origin "https://github.com/$GH_REPO.git"
+          gh auth setup-git
+          if git ls-remote --exit-code origin refs/heads/yozora-data >/dev/null; then
+            git fetch --depth=1 origin refs/heads/yozora-data
+            git update-ref refs/heads/yozora-data FETCH_HEAD
+          fi
+          git add -- queue plan.json catalog-info.json cdn private/sources.json private/fallbacks.txt private/client.mjs private/review.jsonl *.py
+          git commit -q --allow-empty -m "data: prepare $TAG"
+          git push origin HEAD:refs/heads/yozora-data
+          rev=$(git rev-parse HEAD)
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          python3 -c 'import json;print("matrix="+json.dumps(list(range(64))))' >> "$GITHUB_OUTPUT"
+          rid=$(gh api -X POST "repos/$GH_REPO/releases" -f tag_name="$TAG" -f target_commitish="$rev" -f name="$TAG" -F draft=true --jq .id)
+          echo "rid=$rid" >> "$GITHUB_OUTPUT"
+          gh release upload "$TAG" catalog.zip --clobber
+          echo "Committed inventory at $rev. Draft release $rid." >> "$GITHUB_STEP_SUMMARY"
+  enrich:
+    needs: inventory
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        part: ${{ fromJSON(needs.inventory.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          name: yozora-raw-${{ github.run_id }}-${{ github.run_attempt }}
-          path: output/
-          if-no-files-found: error
-          retention-days: 3
-          compression-level: 5
+          ref: ${{ needs.inventory.outputs.rev }}
+          persist-credentials: false
+          sparse-checkout: queue
+      - name: Download original JSON and images for this partition
+        env:
+          TMDB_TOKEN: ${{ secrets.TMDB_TOKEN }}
+          FANART_KEY: ${{ secrets.FANART_KEY }}
+          STILLS: ${{ inputs.stills }}
+        run: python3 worker.py ${{ matrix.part }}
+      - name: Upload verified partition and receipt to draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 publish.py worker ${{ matrix.part }}
+  release:
+    needs: [inventory, enrich]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RID: ${{ needs.inventory.outputs.rid }}
+      REV: ${{ needs.inventory.outputs.rev }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.inventory.outputs.rev }}
+          persist-credentials: false
+      - name: Verify part digests and map every downloaded file
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 finalize.py
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Commit final mapping JSON and publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          gh auth setup-git
+          git add -- cdn/v1/titles cdn/manifest.json coverage.json parts.json missing.jsonl
+          git commit -q -m "data: map $TAG artwork and metadata"
+          git push origin HEAD:refs/heads/yozora-data
+          REV=$(git rev-parse HEAD) python3 publish.py release
